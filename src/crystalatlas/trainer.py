@@ -1744,6 +1744,34 @@ class ScalableTrainer:
             learning_rates=self._learning_rates(),
         )
 
+    def end_phase_early(self) -> TrainingPhase | None:
+        """End the current phase at this epoch boundary (opt-in early stopping).
+
+        The cursor moves to the first epoch of the next nonempty phase, whose factor is
+        configured for training, and that phase is returned (``None`` when the schedule is
+        thereby complete).  The schedule itself is unchanged: its epoch counts remain the
+        maximum budget, and a checkpoint taken afterwards records the moved cursor.  Only
+        allowed at an epoch boundary after at least one epoch of the phase.
+        """
+
+        if self.cursor.epoch >= self.schedule.total_epochs:
+            raise DomainError("the staged training schedule is complete")
+        if self.cursor.microbatch != 0:
+            raise DomainError("a phase can end early only at an epoch boundary")
+        self._require_checkpoint_boundary()
+        if self.phase_epoch == 0:
+            raise DomainError("a phase can end early only after at least one epoch of it")
+        boundary = self.cursor.epoch - self.phase_epoch + self.schedule.to_dict()[
+            f"{self.current_phase.value}_epochs"
+        ]
+        self.cursor = TrainerCursor(
+            epoch=boundary, microbatch=0, optimizer_step=self.cursor.optimizer_step
+        )
+        if boundary >= self.schedule.total_epochs:
+            return None
+        self._configure_phase(self.current_phase)
+        return self.current_phase
+
     def _distributed_contract(self) -> dict[str, Any]:
         return {
             "world_size": self.world_size,

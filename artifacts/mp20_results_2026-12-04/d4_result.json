@@ -1,0 +1,60 @@
+{
+ "cdvae-structural at_1": {
+  "N": 0.3460092858722087,
+  "G": 0.39663939862922837,
+  "N_matches": 3130,
+  "G_matches": 3588,
+  "G_only": 950,
+  "N_only": 492,
+  "both": 2638,
+  "p_exact": 6.603053678425042e-34
+ },
+ "cdvae-structural at_20": {
+  "N": 0.6784214017245191,
+  "G": 0.6879283661286757,
+  "N_matches": 6137,
+  "G_matches": 6223,
+  "G_only": 648,
+  "N_only": 562,
+  "both": 5575,
+  "p_exact": 0.014508679642969924
+ },
+ "harness at_1": {
+  "N": 0.3473358390448817,
+  "G": 0.3980764978996241,
+  "N_matches": 3142,
+  "G_matches": 3601,
+  "G_only": 950,
+  "N_only": 491,
+  "both": 2651,
+  "p_exact": 4.496142319265746e-34
+ },
+ "harness at_20": {
+  "N": 0.6805217775812514,
+  "G": 0.6901392880831306,
+  "N_matches": 6156,
+  "G_matches": 6243,
+  "G_only": 644,
+  "N_only": 557,
+  "both": 5599,
+  "p_exact": 0.013047794485821322
+ },
+ "N rms": {
+  "cdvae-structural at_1": 0.10404344194909021,
+  "cdvae-structural at_20": 0.1124875479242194,
+  "harness at_1": 0.1050558209054354,
+  "harness at_20": 0.11312144301573573
+ },
+ "N present": 8803,
+ "N pymatgen_errors": 0,
+ "N mirror at_20": 0.0018792836612867565,
+ "G rms": {
+  "cdvae-structural at_1": 0.1051842841932146,
+  "cdvae-structural at_20": 0.11204072231749249,
+  "harness at_1": 0.1060688573270784,
+  "harness at_20": 0.11284385613571536
+ },
+ "G present": 8803,
+ "G pymatgen_errors": 0,
+ "G mirror at_20": 0.0015476453681185054
+}

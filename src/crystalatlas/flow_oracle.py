@@ -68,6 +68,8 @@ Tensor = torch.Tensor
 _EPSILON = 2.0**-52
 _TAU_SERIES_LIMIT = 1.0e-2
 _CHUNK = 2048
+# Complex terms per chunk of the direct per-time series (velocity_at_times).
+_DIRECT_BUDGET = 1 << 22
 
 
 @dataclass(frozen=True)
@@ -490,6 +492,94 @@ class TinyFlowOracle:
 
         _, lattice, torus = self._mixture(time, z, eta)
         return FlowVelocity(z=lattice, eta=torus @ self.period_basis)
+
+    def velocity_at_times(self, time: Tensor, z: Tensor, eta: Tensor) -> FlowVelocity:
+        """:meth:`velocity` with one time per state: ``time`` is ``[B]``.
+
+        Used as an exact regression target on CFM path samples, whose times
+        differ per sample (review 2026-11-20, M2: oracle distillation).  The
+        lattice part is the same elementwise arithmetic as :meth:`velocity`; the
+        torus series is summed directly over its modes, so the two agree to
+        rounding (``tests/test_oracle_distillation.py``).
+        """
+
+        _, lattice, torus = self._mixture_at_times(time, z, eta)
+        return FlowVelocity(z=lattice, eta=torus @ self.period_basis)
+
+    def _torus_components_at_times(self, time: Tensor, points: Tensor) -> tuple[Tensor, Tensor]:
+        """:meth:`_torus_components` with one time per point.
+
+        The same half-spectrum series.  The phase is frame-invariant: with
+        ``a' = a U^-1`` and ``n' = U n``, ``n' . a' = n . a``, so the given-basis
+        frequencies are paired with the given-basis points and the series is
+        summed directly instead of axis by axis.
+        """
+
+        records, terms = self._record_coefficients.shape
+        rows = max(1, _DIRECT_BUDGET // max(records * terms, 1))
+        densities, currents = [], []
+        pieces = zip(torch.split(time, rows), torch.split(points, rows), strict=True)
+        for chunk_time, chunk in pieces:
+            scaled = self._frequencies[None] * (1.0 - chunk_time)[:, None, None]  # [B, T, D]
+            box = torch.sinc(scaled)
+            first = _tau(scaled)
+            waves = torch.exp(2j * math.pi * (chunk @ self._frequencies.T).to(torch.complex128))
+            series = self._record_coefficients[None] * waves[:, None, :]  # [B, M, T]
+            densities.append((series * box.prod(dim=-1)[:, None, :]).sum(-1).real)
+            parts = []
+            for j in range(self.intrinsic_dimension):
+                others = torch.cat((box[..., :j], box[..., j + 1 :]), dim=-1).prod(dim=-1)
+                parts.append((series * (1j * first[..., j] * others)[:, None, :]).sum(-1).real)
+            currents.append(
+                torch.stack(parts, dim=-1)
+                if parts
+                else densities[-1].new_zeros(*densities[-1].shape, 0)
+            )
+        return torch.cat(densities), torch.cat(currents)
+
+    def _mixture_at_times(
+        self, time: Tensor, z: Tensor, eta: Tensor
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """:meth:`_mixture` with one time per state."""
+
+        time = torch.as_tensor(time, dtype=z.dtype)
+        if z.ndim != 2 or eta.ndim != 2 or len(z) != len(eta):
+            raise DomainError("the oracle evaluates batches z [B, d_z] and eta [B, D]")
+        if time.ndim != 1 or len(time) != len(z):
+            raise DomainError("velocity_at_times takes one time per state")
+        shrink = 1.0 - time
+        variance = shrink * shrink + time * time * self.sigma_z**2
+        offset = z[:, None, :] - time[:, None, None] * self.z_data[None, :, :]  # [B, M, d_z]
+        log_z = -0.5 * (
+            (offset * offset).sum(-1) / variance[:, None]
+            + self.lattice_dimension * torch.log(2.0 * math.pi * variance)[:, None]
+        )
+        slope = (time * self.sigma_z**2 - shrink) / variance
+        component_z = self.z_data[None] + slope[:, None, None] * offset
+        scale = log_z.max(dim=1, keepdim=True).values
+        prior = self.weights * torch.exp(log_z - scale) / len(self.lattice_actions)
+        coefficients = eta @ self._inverse_basis
+        total = torch.zeros(len(z), dtype=z.dtype)
+        lattice_flux = torch.zeros_like(z)
+        torus_flux = torch.zeros_like(eta)
+        for action, inverse, shift in zip(
+            self.lattice_actions,
+            self.inverse_lattice_actions,
+            self.lattice_translations,
+            strict=True,
+        ):
+            density, current = self._torus_components_at_times(
+                time, (coefficients - shift) @ inverse
+            )
+            if not bool((density > 0.0).all().item()):
+                raise InvariantViolation("certified toy density lost positivity")
+            weight = prior * density
+            total = total + weight.sum(1)
+            lattice_flux = lattice_flux + (weight[..., None] * component_z).sum(1)
+            pushed = self._push_current((prior[..., None] * current).sum(1), action)
+            torus_flux = torus_flux + pushed
+        log_density = scale.squeeze(1) + torch.log(total) - self._log_cell_volume
+        return log_density, lattice_flux / total[:, None], torus_flux / total[:, None]
 
     def base_log_density(self, z: Tensor, eta: Tensor) -> Tensor:
         del eta

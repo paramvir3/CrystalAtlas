@@ -39,13 +39,20 @@ from .dataset_builder import (
     DatasetBuildManifest,
     SourceRecordReference,
 )
-from .dataset_provenance import DatasetSourceManifest, SourceRecordScopeEvidence
+from .dataset_provenance import (
+    DatasetSourceManifest,
+    SourceRecordScopeEvidence,
+    source_split_partitions,
+)
 from .dataset_splits import (
+    AnySplitMode,
     DatasetSplitManifest,
     FrozenSplitKeys,
+    SourceSplitMode,
     SplitMode,
     SplitRecord,
     audit_dataset_split,
+    parse_split_mode,
 )
 from .errors import DomainError, InvariantViolation
 from .ingestion import CanonicalizationReceipt
@@ -298,13 +305,13 @@ class StoredFile:
 class StoredSplit:
     """One authenticated split receipt retained with the training tensors."""
 
-    mode: SplitMode
+    mode: AnySplitMode
     manifest_fingerprint: str
     file: StoredFile
 
     def __post_init__(self) -> None:
-        if not isinstance(self.mode, SplitMode):
-            raise TypeError("stored split mode must be SplitMode")
+        if not isinstance(self.mode, (SplitMode, SourceSplitMode)):
+            raise TypeError("stored split mode must be SplitMode or SourceSplitMode")
         _require_digest(self.manifest_fingerprint, name="split manifest fingerprint")
         if not isinstance(self.file, StoredFile):
             raise TypeError("stored split file must be StoredFile")
@@ -327,7 +334,7 @@ class StoredSplit:
             name="stored split",
         )
         try:
-            mode = SplitMode(value["mode"])
+            mode = parse_split_mode(value["mode"])
         except (TypeError, ValueError) as exc:
             raise DomainError("stored split has an unknown mode") from exc
         return cls(
@@ -1671,7 +1678,7 @@ class DatasetStore:
         build_manifest: DatasetBuildManifest,
         source_manifest: DatasetSourceManifest,
         record_index: tuple[StoredRecordIndexEntry, ...],
-        split_manifests: Mapping[SplitMode, DatasetSplitManifest],
+        split_manifests: Mapping[AnySplitMode, DatasetSplitManifest],
         notice_text: str,
         metadata: tuple[tuple[Mapping[str, object], ...], ...],
     ) -> None:
@@ -1823,6 +1830,9 @@ class DatasetStore:
                                 scaffold_key=identity.scaffold_key,
                                 element_set=support,
                             ),
+                            source_partitions=source_split_partitions(
+                                summary.alias_scope_evidence
+                            ),
                         )
                     )
             finally:
@@ -1840,7 +1850,7 @@ class DatasetStore:
         )
         if stored_split_bindings != build_manifest.split_manifest_fingerprints:
             raise DomainError("stored split receipts disagree with the build manifest")
-        parsed_splits: dict[SplitMode, DatasetSplitManifest] = {}
+        parsed_splits: dict[AnySplitMode, DatasetSplitManifest] = {}
         if manifest.splits:
             expected_directories.add(_SPLIT_DIRECTORY)
         for descriptor in manifest.splits:
@@ -1994,11 +2004,11 @@ class DatasetStore:
     def record_ids(self) -> tuple[str, ...]:
         return tuple(self._locations)
 
-    def split_manifest_for(self, mode: SplitMode) -> DatasetSplitManifest:
-        """Return the authenticated leakage audit receipt for ``mode``."""
+    def split_manifest_for(self, mode: AnySplitMode) -> DatasetSplitManifest:
+        """Return the authenticated split receipt (leakage audit or declared) for ``mode``."""
 
-        if not isinstance(mode, SplitMode):
-            raise TypeError("mode must be SplitMode")
+        if not isinstance(mode, (SplitMode, SourceSplitMode)):
+            raise TypeError("mode must be SplitMode or SourceSplitMode")
         try:
             return self.split_manifests[mode]
         except KeyError as exc:

@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from functools import partial
 
 from .._optional import require_torch
+from ..errors import DomainError
 from .composition import CompositionEncoder, make_element_embedding
 from .equivariant_transformer import (
     PeriodicEdges,
@@ -121,6 +122,7 @@ def reduce_cartesian_to_intrinsic(
     maximum_condition_number_float32: float = 1.0e4,
     maximum_condition_number_float64: float = 1.0e6,
     checks: DeviceChecks | None = None,
+    rank_certificate: str = "device-v1",
 ) -> Tensor:
     """Solve the exact translation-quotient least-squares problem (3.10).
 
@@ -197,7 +199,7 @@ def reduce_cartesian_to_intrinsic(
                 else float(maximum_condition_number_float32)
             )
             _certify_batched_tangent_rank(
-                torch.linalg.svdvals(matrix.detach()).unsqueeze(0),
+                _certificate_singular_values(matrix.detach(), rank_certificate).unsqueeze(0),
                 torch.full((1,), intrinsic_dim, dtype=torch.long),
                 torch.full((1,), matrix.shape[0] // 3, dtype=torch.long),
                 maximum_condition,
@@ -223,6 +225,34 @@ def reduce_cartesian_to_intrinsic(
         if own:
             checks.raise_first()
         return solution.to(dtype=cartesian_vectors.dtype)
+
+
+RANK_CERTIFICATE_BACKENDS = ("device-v1", "host-lapack-v1")
+"""Where the tangent-rank certificate's singular values are computed (2026-12-01).
+
+``device-v1`` (default) calls ``torch.linalg.svdvals`` on the matrices' device.
+``host-lapack-v1`` copies the detached Float64 matrices to the CPU and calls the
+same function there (LAPACK), then returns the values to the device.  On CUDA,
+cuSOLVER's batched SVD of the translation-centred Jacobians becomes very slow
+once a crystal has more than about 32 tangent coordinates (2026-12-01, RTX 5060 Ti:
+480-620 ms per batch of 64 against 5.5-8.6 ms on the CPU, relative agreement
+3e-13).  The singular values only decide the certificate; no loss, velocity or
+gradient reads them, so every computed value is the same under both backends, and
+the decision can differ only for a crystal whose condition number lies within
+rounding of the declared bound.
+"""
+
+
+def _certificate_singular_values(matrix: Tensor, backend: str) -> Tensor:
+    """Singular values of the detached certificate matrices under ``backend``."""
+
+    if backend == "device-v1":
+        return torch.linalg.svdvals(matrix)
+    if backend == "host-lapack-v1":
+        if matrix.device.type == "cpu":
+            return torch.linalg.svdvals(matrix)
+        return torch.linalg.svdvals(matrix.to(device="cpu")).to(device=matrix.device)
+    raise ValueError(f"rank_certificate must be one of {RANK_CERTIFICATE_BACKENDS}")
 
 
 def _certify_batched_tangent_rank(
@@ -319,6 +349,7 @@ def reduce_cartesian_to_intrinsic_packed(
     maximum_condition_number_float32: float = 1.0e4,
     maximum_condition_number_float64: float = 1.0e6,
     checks: DeviceChecks | None = None,
+    rank_certificate: str = "device-v1",
 ) -> Tensor:
     """:func:`reduce_cartesian_to_intrinsic` of a topology-homogeneous batch.
 
@@ -366,7 +397,9 @@ def reduce_cartesian_to_intrinsic_packed(
         normal = torch.einsum("bnci,bncj->bij", centered_jacobian, centered_jacobian)
         right_hand_side = torch.einsum("bnci,bnc->bi", centered_jacobian, centered_vectors)
         _certify_batched_tangent_rank(
-            torch.linalg.svdvals(centered_jacobian.detach().reshape(batch, -1, intrinsic_dim)),
+            _certificate_singular_values(
+                centered_jacobian.detach().reshape(batch, -1, intrinsic_dim), rank_certificate
+            ),
             torch.full((batch,), intrinsic_dim, dtype=torch.long),
             torch.full((batch,), atoms, dtype=torch.long),
             float(maximum_condition_number_float64)
@@ -453,6 +486,7 @@ def reduce_cartesian_to_intrinsic_padded(
     maximum_condition_number_float32: float = 1.0e4,
     maximum_condition_number_float64: float = 1.0e6,
     checks: DeviceChecks | None = None,
+    rank_certificate: str = "device-v1",
 ) -> Tensor:
     """Batched exact translation-quotient solves (3.10) for a padded batch.
 
@@ -502,7 +536,9 @@ def reduce_cartesian_to_intrinsic_padded(
             vectors - vectors.sum(dim=1, keepdim=True) / counts[:, None, None]
         ) * real[:, :, None]
         _certify_batched_tangent_rank(
-            torch.linalg.svdvals(centered_jacobian.detach().reshape(batch, -1, width)),
+            _certificate_singular_values(
+                centered_jacobian.detach().reshape(batch, -1, width), rank_certificate
+            ),
             intrinsic_dimensions,
             counts,
             float(maximum_condition_number_float64)
@@ -534,8 +570,67 @@ def reduce_cartesian_to_intrinsic_padded(
         return solution.to(dtype=cartesian_vectors.dtype)
 
 
+TIME_FEATURE_SCHEMES = ("dyadic-v1", "band-limited-v1")
+"""Versioned flow-time feature sets of :class:`_TimeFeatures` (review 2026-11-20, M3)."""
+
+BAND_LIMIT_STEPS_PER_PERIOD = 8
+"""The band limit ``f h <= 1/8``: every time-feature period spans at least 8 RK4 steps."""
+
+
+def time_feature_cycles(scheme: str, count: int) -> tuple[int, ...]:
+    """Exact frequencies ``f_k`` (cycles per unit flow time) of the time features.
+
+    The features of a flow time ``t`` are ``(t, sin 2 pi f_k t, cos 2 pi f_k t)``,
+    ``k = 0, ..., K - 1`` with ``K = count`` (all sines, then all cosines):
+
+    * ``dyadic-v1`` (legacy): ``f_k = 2^k``;
+    * ``band-limited-v1`` (review 2026-11-20, M3): ``f_k = k + 1``, the first ``K``
+      harmonics of the unit time interval.
+
+    Both sets are integers, so every sine and cosine is 1-periodic in ``t``; the
+    raw ``t`` feature separates ``t = 0`` from ``t = 1``.
+    """
+
+    if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+        raise DomainError("num_time_frequencies must be a positive integer")
+    if scheme == "dyadic-v1":
+        return tuple(2**k for k in range(count))
+    if scheme == "band-limited-v1":
+        return tuple(range(1, count + 1))
+    raise DomainError("time_features must be 'dyadic-v1' or 'band-limited-v1'")
+
+
+def band_limited_step_count(scheme: str, count: int) -> int:
+    """Smallest RK4 step count ``N`` at which every time feature is band-limited.
+
+    Classic RK4 with ``N`` steps of ``h = 1/N`` evaluates the field only on the
+    stage grid ``S_N = {m / (2N) : m = 0, ..., 2N}``, whose Nyquist frequency is
+    ``N`` cycles per unit time.  The band limit is ``f_k h <= 1/8`` for every
+    ``k``, i.e. ``N >= 8 max_k f_k``: every feature is then sampled at 16 or more
+    stage times per period, a factor of 8 or more below the Nyquist frequency of
+    ``S_N``, so no feature is aliased there.  ``dyadic-v1`` with ``K = 8`` needs
+    ``N >= 1024`` (at the declared ``N = 64`` its ``f = 64`` and ``f = 128`` sines
+    vanish on ``S_64`` and the ``f = 128`` cosine is identically one);
+    ``band-limited-v1`` with ``K = 8`` needs ``N >= 64``.  A larger ``N`` keeps the
+    band limit; a smaller one breaks it.
+    """
+
+    return BAND_LIMIT_STEPS_PER_PERIOD * max(time_feature_cycles(scheme, count))
+
+
 class _TimeFeatures(nn.Module):
-    def __init__(self, num_frequencies: int) -> None:
+    """``(t, sin 2 pi f_k t, cos 2 pi f_k t)`` with ``f_k`` of :func:`time_feature_cycles`.
+
+    The feature dimension ``1 + 2 K`` is the same for every scheme.  The
+    ``dyadic-v1`` buffer keeps its historical construction (the global default
+    dtype, persistent in the state dict), so legacy fields are bit-identical.
+    The ``band-limited-v1`` angular frequencies ``2 pi (k + 1)`` are built in
+    float64 and are not persistent: they are a declared constant of the scheme,
+    and a strict state-dict load across the two schemes fails on the missing or
+    unexpected key instead of silently replacing the frequencies.
+    """
+
+    def __init__(self, num_frequencies: int, *, scheme: str = "dyadic-v1") -> None:
         super().__init__()
         if (
             isinstance(num_frequencies, bool)
@@ -543,10 +638,18 @@ class _TimeFeatures(nn.Module):
             or num_frequencies < 1
         ):
             raise ValueError("num_time_frequencies must be a positive integer")
-        frequencies = (
-            2.0 * math.pi * torch.pow(torch.tensor(2.0), torch.arange(num_frequencies))
-        )
-        self.register_buffer("frequencies", frequencies)
+        self.scheme = scheme
+        self.cycles = time_feature_cycles(scheme, num_frequencies)
+        if scheme == "dyadic-v1":
+            frequencies = (
+                2.0 * math.pi * torch.pow(torch.tensor(2.0), torch.arange(num_frequencies))
+            )
+            self.register_buffer("frequencies", frequencies)
+        else:
+            frequencies = torch.tensor(
+                [2.0 * math.pi * cycle for cycle in self.cycles], dtype=torch.float64
+            )
+            self.register_buffer("frequencies", frequencies, persistent=False)
 
     @property
     def output_dim(self) -> int:
@@ -592,6 +695,58 @@ class _TimeFeatures(nn.Module):
         )
         phase = values[:, None] * self.frequencies.to(dtype=dtype, device=device)
         return torch.cat((values[:, None], torch.sin(phase), torch.cos(phase)), dim=-1)
+
+
+LATTICE_GAIN_SCHEDULES = ("constant-v1", "exact-bound-v1")
+"""Versioned bounds of the lattice head's linear map (review 2026-11-20, C4)."""
+
+
+def lattice_gain_bound(
+    time: Tensor, *, growth_bound: float, slots: int, sigma: float
+) -> Tensor:
+    """Entrywise bound ``gamma(t)`` of the ``exact-bound-v1`` lattice head.
+
+    The lattice velocity is ``v_z = C^T (A C z + r)``.  ``C`` is the chart's
+    orthonormal commutant basis (``commutant-v2``) or the first ``d`` columns of
+    the ``D x D`` identity (``truncated-v1``), ``|r_k| <= R`` (``R =
+    lattice_residual_bound``) and ``A = gamma(t) T`` with ``|T_kl| <= 1`` (a
+    ``tanh`` output).  With ``g = growth_bound`` and ``D = slots``,
+
+        gamma(t) = g / D + 1 / (sigma + (1 - t)_+),    (1 - t)_+ = max(1 - t, 0),
+
+    so ``g / D < gamma(t) <= g / D + 1 / sigma`` for every finite ``t``, and on
+    ``[0, 1]`` it is ``g / D + 1 / (1 - t + sigma)``.  Along a unit chart
+    direction ``e`` the affine gain obeys ``|e^T C^T A C e| <= gamma(t) |C e|_1^2``:
+    ``gamma(t)`` when ``|C e|_1 = 1``, i.e. along a cell axis and along every chart
+    axis of ``truncated-v1`` (the F10 toys' one-dimensional charts).
+
+    Shape.  For ``z_0 ~ N(0, 1)``, one endpoint mode ``N(m, sigma^2)`` and the
+    linear path, the exact CFM field is ``v = m + s(t) (z - t m)`` with slope
+    ``s(t) = (t sigma^2 - (1 - t)) / ((1 - t)^2 + t^2 sigma^2)``; its minimum is
+    close to ``-1 / (2 sigma)`` near ``1 - t = sigma``.  The bound reaches
+    ``g / D + 1 / (2 sigma)`` at ``1 - t = sigma``; ``constant-v1`` is ``g / D``
+    (``4/3`` at the defaults) at every ``t``.  The bound is matched to that point,
+    not proved to dominate ``|s(t)|`` at every ``t``.
+
+    Caratheodory conditions (theory, Theorem 2.9b; obligation F9) still hold.
+    ``|A_kl| <= gamma(t)`` gives ``||A||_2 <= ||A||_F <= D gamma(t)``, and ``C``
+    has orthonormal columns, so
+
+        ||v_z(t, q)|| <= D gamma(t) ||z|| + R sqrt(D) <= a(t) (1 + ||z||),
+        a(t) = D gamma(t) + R sqrt(D),
+
+    with ``a`` in ``L^1([0, 1])``, because
+
+        int_0^1 gamma(t) dt = g / D + ln((1 + sigma) / sigma) < infinity,
+        int_0^1 dt / (1 - t + sigma) = ln((1 + sigma) / sigma).
+
+    The state dependence of ``A`` is that of the legacy head's ``T`` times the
+    bounded factor ``gamma(t)``, so a Lipschitz bound ``L(t)`` of the legacy head
+    becomes at most ``(1 + D / (g sigma)) L(t)``, again in ``L^1``.  ``sigma > 0``
+    is necessary: at ``sigma = 0`` the integral diverges like ``-ln(1 - t)``.
+    """
+
+    return growth_bound / float(slots) + 1.0 / (sigma + torch.clamp(1.0 - time, min=0.0))
 
 
 @dataclass(frozen=True)
@@ -650,6 +805,20 @@ class IntrinsicFieldConfig:
     ``C^T A C z + C^T r`` in canonical Sym(3) coordinates, where ``C`` (6 x d) is
     the chart's orthonormal commutant basis; it requires six slots.
     """
+    time_features: str = "dyadic-v1"
+    """``dyadic-v1`` (legacy) or ``band-limited-v1`` (review 2026-11-20, M3); see
+    :func:`time_feature_cycles`.  The feature dimension is the same for both."""
+    lattice_gain_schedule: str = "constant-v1"
+    """Bound on the lattice head's linear map ``A`` (review 2026-11-20, C4).
+
+    ``constant-v1`` (legacy): ``A = g T / D``.  ``exact-bound-v1``: ``A = gamma(t) T``
+    with ``gamma(t) = g / D + 1 / (sigma + (1 - t)_+)`` (:func:`lattice_gain_bound`).
+    ``T`` is the head's ``tanh`` output, ``g = lattice_linear_growth_bound``,
+    ``D = max_lattice_dim`` and ``sigma = lattice_gain_sigma``.
+    """
+    lattice_gain_sigma: float | None = None
+    """``exact-bound-v1`` only: the lattice endpoint scale ``sigma_z`` of the CFM law
+    (``CFMDequantization.sigma_lattice``); ``None`` under ``constant-v1``."""
 
 
 def _commutant_basis(
@@ -752,6 +921,9 @@ class IntrinsicGeometryField(nn.Module):
 
     def __init__(self, config: IntrinsicFieldConfig) -> None:
         super().__init__()
+        # A runtime execution choice (2026-12-01), not part of the config, the state dict
+        # or any manifest: see RANK_CERTIFICATE_BACKENDS and set_rank_certificate.
+        self.rank_certificate = "device-v1"
         nonnegative_integers = {"atom_feature_dim": config.atom_feature_dim}
         positive_integers = {
             "composition_dim": config.composition_dim,
@@ -816,6 +988,22 @@ class IntrinsicGeometryField(nn.Module):
             raise ValueError("local_vector_normalization must be 'rms-v1' or 'soft-v2'")
         if config.lattice_head == "commutant-v2" and config.max_lattice_dim != 6:
             raise ValueError("the commutant-v2 lattice head needs six canonical Sym(3) slots")
+        if config.time_features not in TIME_FEATURE_SCHEMES:
+            raise DomainError("time_features must be 'dyadic-v1' or 'band-limited-v1'")
+        if config.lattice_gain_schedule not in LATTICE_GAIN_SCHEDULES:
+            raise DomainError("lattice_gain_schedule must be 'constant-v1' or 'exact-bound-v1'")
+        gain_sigma = config.lattice_gain_sigma
+        if config.lattice_gain_schedule == "constant-v1":
+            if gain_sigma is not None:
+                raise DomainError("lattice_gain_sigma applies only to exact-bound-v1")
+        elif (
+            gain_sigma is None
+            or isinstance(gain_sigma, bool)
+            or not isinstance(gain_sigma, (int, float))
+            or not math.isfinite(float(gain_sigma))
+            or float(gain_sigma) <= 0.0
+        ):
+            raise DomainError("exact-bound-v1 needs a finite positive lattice_gain_sigma")
         if config.backbone not in {"invariant_global", "equivariant_local"}:
             raise ValueError(
                 "backbone must be 'invariant_global' or 'equivariant_local'"
@@ -866,7 +1054,9 @@ class IntrinsicGeometryField(nn.Module):
             config.max_atomic_number + 1,
             config.species_embedding_dim,
         )
-        self.time_features = _TimeFeatures(config.num_time_frequencies)
+        self.time_features = _TimeFeatures(
+            config.num_time_frequencies, scheme=config.time_features
+        )
         transformer_input_dim = (
             config.atom_feature_dim
             + config.species_embedding_dim
@@ -957,6 +1147,37 @@ class IntrinsicGeometryField(nn.Module):
         return self.flow_composition_encoder(
             atomic_numbers, reduced_counts, descriptors=descriptors
         )
+
+    def _lattice_linear(self, neural_linear: Tensor, time: Tensor | float) -> Tensor:
+        """The lattice head's linear map ``A`` from its ``tanh`` outputs ``T`` (C4).
+
+        ``neural_linear`` is ``T`` in master precision, ``[D, D]`` for one crystal
+        or ``[B, D, D]`` with ``time`` of shape ``[B]``.  ``constant-v1`` returns
+        the legacy ``g T / D`` with the legacy operation order (bit-identical);
+        ``exact-bound-v1`` returns ``gamma(t) T`` (:func:`lattice_gain_bound`),
+        hence ``|A_kl| <= gamma(t)`` exactly for every input, since ``|T_kl| <= 1``
+        and rounding a product with a factor of modulus at most one is monotone.
+        """
+
+        config = self.config
+        if config.lattice_gain_schedule == "constant-v1":
+            return (
+                config.lattice_linear_growth_bound
+                * neural_linear
+                / float(config.max_lattice_dim)
+            )
+        if config.lattice_gain_sigma is None:
+            raise DomainError("exact-bound-v1 needs a finite positive lattice_gain_sigma")
+        value = torch.as_tensor(time, dtype=neural_linear.dtype, device=neural_linear.device)
+        if neural_linear.ndim == 2:
+            value = value.reshape(())
+        gain = lattice_gain_bound(
+            value,
+            growth_bound=config.lattice_linear_growth_bound,
+            slots=config.max_lattice_dim,
+            sigma=float(config.lattice_gain_sigma),
+        )
+        return gain[..., None, None] * neural_linear
 
     def forward(
         self,
@@ -1217,11 +1438,7 @@ class IntrinsicGeometryField(nn.Module):
                 checks=checks,
             )
             residual = self.config.lattice_residual_bound * neural_residual.to(dtype=dtype)
-            linear = (
-                self.config.lattice_linear_growth_bound
-                * neural_linear.to(dtype=dtype)
-                / float(self.config.max_lattice_dim)
-            )
+            linear = self._lattice_linear(neural_linear.to(dtype=dtype), time)
             dimension = z.numel()
             if commutant is None:
                 lattice_velocity = (
@@ -1529,16 +1746,13 @@ class IntrinsicGeometryField(nn.Module):
                     self.config.maximum_tangent_condition_number_float64
                 ),
                 checks=checks,
+                rank_certificate=self.rank_certificate,
             )
             scalar_channels = transformed.scalar_channels.to(dtype=dtype).reshape(
                 batch, atom_count, self.config.scalar_dim
             )
             residual = self.config.lattice_residual_bound * neural_residual.to(dtype=dtype)
-            linear = (
-                self.config.lattice_linear_growth_bound
-                * neural_linear.to(dtype=dtype)
-                / float(self.config.max_lattice_dim)
-            )
+            linear = self._lattice_linear(neural_linear.to(dtype=dtype), time_value)
             if packed_commutant is None:
                 lattice_velocity = (
                     torch.bmm(
@@ -1565,6 +1779,17 @@ class IntrinsicGeometryField(nn.Module):
             interaction_count=interaction_count,
             edges=packed_edges,
         )
+
+    def set_rank_certificate(self, backend: str) -> None:
+        """Choose where the tangent-rank certificate's singular values are computed.
+
+        One of :data:`RANK_CERTIFICATE_BACKENDS`; it changes no computed value (see
+        there) and is not saved with the field.
+        """
+
+        if backend not in RANK_CERTIFICATE_BACKENDS:
+            raise ValueError(f"rank_certificate must be one of {RANK_CERTIFICATE_BACKENDS}")
+        self.rank_certificate = backend
 
     def forward_padded(
         self,
@@ -1813,13 +2038,10 @@ class IntrinsicGeometryField(nn.Module):
                     self.config.maximum_tangent_condition_number_float64
                 ),
                 checks=checks,
+                rank_certificate=self.rank_certificate,
             )
             residual = self.config.lattice_residual_bound * neural_residual.to(dtype=dtype)
-            linear = (
-                self.config.lattice_linear_growth_bound
-                * neural_linear.to(dtype=dtype)
-                / float(self.config.max_lattice_dim)
-            )
+            linear = self._lattice_linear(neural_linear.to(dtype=dtype), time_value)
             if commutant is None:
                 lattice_velocity = (
                     torch.bmm(

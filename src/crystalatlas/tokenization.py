@@ -8,6 +8,7 @@ value as the ID.  The codec contains no learned state and is fingerprintable.
 from __future__ import annotations
 
 import json
+from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from hashlib import sha256
@@ -26,6 +27,9 @@ from .errors import DomainError
 
 IntArray = npt.NDArray[np.int64]
 BoolArray = npt.NDArray[np.bool_]
+
+_ENCODING_CACHE_SIZE = 1 << 17
+"""Compositions whose exact encodings a codec keeps (more than MP-20's 45 229 records)."""
 
 _TYPE_IDS = {
     TokenKind.SUPPORT_SIZE: 0,
@@ -78,6 +82,10 @@ class CompositionTokenCodec:
         self.grammar = grammar
         self.vocab_size = max(119, grammar.domain.max_atoms + 1)
         self.max_sequence_length = 2 * grammar.domain.max_support_size + 2
+        # ``encode`` is a pure function of the grammar and the composition, and the
+        # training collate re-encodes every record of every batch of every epoch, so
+        # the exact encodings are kept (bounded LRU; the arrays are read-only).
+        self._encoded: OrderedDict[Composition, EncodedComposition] = OrderedDict()
 
     @property
     def fingerprint(self) -> str:
@@ -129,6 +137,19 @@ class CompositionTokenCodec:
         )
 
     def encode(self, composition: Composition) -> EncodedComposition:
+        if not isinstance(composition, Composition):
+            return self._encode(composition)  # its own validation errors, uncached
+        cached = self._encoded.get(composition)
+        if cached is not None:
+            self._encoded.move_to_end(composition)
+            return cached
+        encoded = self._encode(composition)
+        self._encoded[composition] = encoded
+        if len(self._encoded) > _ENCODING_CACHE_SIZE:
+            self._encoded.popitem(last=False)
+        return encoded
+
+    def _encode(self, composition: Composition) -> EncodedComposition:
         serialization = self.grammar.serialize(composition)
         token_pairs = [self.encode_token(token) for token in serialization]
         legal = np.zeros((len(serialization), self.vocab_size), dtype=bool)

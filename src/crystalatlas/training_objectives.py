@@ -20,7 +20,7 @@ from __future__ import annotations
 import json
 import math
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from hashlib import sha256
 from types import MappingProxyType
@@ -29,13 +29,20 @@ from typing import Any
 import numpy as np
 
 from ._optional import require_torch
+from .catalogue import SpaceGroupSetting
+from .cfm_targets import require_cfm_target
+from .composition import Composition
+from .constraints import SuffixReachability
 from .cover import canonical_rows
+from .cover_legality import centring_multiplier, legal_multipliers
 from .decoder import ExactCrystalDecoder
 from .errors import DomainError, InvariantViolation
 from .geometry import ContinuousCover
-from .learned import CrystalAtlasModel, LearnedCrystalGenerator
+from .learned import GEOMETRY_PATH_BATCHINGS, CrystalAtlasModel, LearnedCrystalGenerator
 from .nn.bridge import geometry_bridge_numerical_contract
 from .nn.cover_sampling import operation_derived_row_features
+from .nn.selector import GROUP_FIRST
+from .tokenization import CompositionTokenCodec
 from .trainer import (
     ComponentLosses,
     ComponentModels,
@@ -188,6 +195,12 @@ class CFMDequantization:
     2026-10-29, C1): the noise covariance is ``sigma^2 (J_hat^T P_N J_hat)^-1`` at
     the record, so ``sigma_intrinsic`` is the RMS translation-quotient Cartesian
     displacement per free coordinate in angstrom, the metric of the loss."""
+    cfm_target: str = "sampled-v1"
+    """Regression target of the CFM objective (review 2026-11-20, M2):
+    ``sampled-v1`` (legacy) the sampled velocity ``U``; ``rao-blackwell-v1`` its
+    conditional expectation ``E[U | X, m]`` under this kernel
+    (:mod:`crystalatlas.cfm_targets`), with the same draws and the same population
+    minimizer.  Recorded in the contract only when not the legacy value."""
 
     def __post_init__(self) -> None:
         if (
@@ -209,6 +222,7 @@ class CFMDequantization:
             or not 0.0 <= probability <= 1.0
         ):
             raise DomainError("basis_augmentation_probability must lie in [0, 1]")
+        require_cfm_target(self.cfm_target)
 
     def to_dict(self) -> dict[str, str]:
         payload = {
@@ -222,6 +236,8 @@ class CFMDequantization:
             payload["basis_augmentation_probability_hex"] = float(
                 self.basis_augmentation_probability
             ).hex()
+        if self.cfm_target != "sampled-v1":
+            payload["cfm_target"] = self.cfm_target
         return payload
 
 
@@ -294,6 +310,33 @@ class CoverFactorTerms:
 
 
 @dataclass(frozen=True, slots=True)
+class GroupFirstCoverFactorTerms:
+    """Per-structure terms of the ``group-first-v1`` cover factorization (review C2).
+
+    The teacher-forced cover negative log-likelihood of one structure is
+    ``group_nll + multiplier_nll + row_nll`` with
+
+    ``group_nll = -log p(G | c)`` over ``G(c)``,
+    ``multiplier_nll = -log p(m | G, c)`` over ``M(G, c)``, ``m = nu / I_G``, and
+    ``row_nll = -sum_r log p(a_r | c, m, G, a_<r)``,
+
+    each normalized over its exact legal action set.  References, ranks and
+    row errors are defined as in :class:`CoverFactorTerms`.  ``multiplier_nll``
+    and ``multiplier_reference`` are exactly zero when ``M(G, c)`` has one element.
+    """
+
+    group_nll: Tensor
+    multiplier_nll: Tensor
+    row_nll: Tensor
+    group_reference: Tensor
+    multiplier_reference: Tensor
+    row_reference: Tensor
+    group_rank: Tensor
+    multiplier_rank: Tensor
+    row_errors: Tensor
+
+
+@dataclass(frozen=True, slots=True)
 class _CoverLogits:
     nu_logits: Tensor
     group_logits: Tensor
@@ -304,6 +347,127 @@ class _CoverLogits:
     nu_legal: Tensor
     group_legal: Tensor
     row_legal: Tensor
+
+
+@dataclass(frozen=True, slots=True)
+class _GroupFirstCoverLogits:
+    group_logits: Tensor
+    multiplier_logits: Tensor
+    row_logits: Tensor
+    group_targets: Tensor
+    multiplier_targets: Tensor
+    row_targets: Tensor
+    group_legal: Tensor
+    multiplier_legal: Tensor
+    row_legal: Tensor
+
+
+@dataclass(frozen=True, slots=True)
+class _CoverInputs:
+    """Selector inputs of one topology batch shared by both factorizations."""
+
+    numbers: Tensor
+    counts: Tensor
+    group_targets: Tensor
+    row_features: Tensor
+    selected_actions: Tensor
+    candidates: Tensor
+    candidate_legal: Tensor
+    row_targets: Tensor
+
+
+COVER_BATCHINGS: tuple[str, ...] = ("per-part-v1", "fused-v1")
+"""How the cover loss of a mixed batch is evaluated.
+
+``per-part-v1`` (default): one selector call per topology part.  ``fused-v1`` (opt-in): one
+call over every record.  The parts differ in space group, so species, rows and candidate
+actions are padded at their ends: species with atomic number 0 and count 0 (the encoders'
+own padding, masked exactly), actions as illegal, and rows after the last real row, which
+the causal row transformer never lets a real row see.  A padded row keeps one legal action
+(index 0) as its target, so its negative log-likelihood is exactly zero with zero
+gradient.  The per-record losses are those of the parts; only rounding differs.
+"""
+
+
+def _padded_cat(tensors: Sequence[Tensor], *, fill: float | bool = 0) -> Tensor:
+    """Concatenate along the batch axis, each other axis padded at its end with ``fill``."""
+
+    shape = tuple(
+        max(int(tensor.shape[axis]) for tensor in tensors)
+        for axis in range(1, tensors[0].ndim)
+    )
+    rows = sum(int(tensor.shape[0]) for tensor in tensors)
+    output = tensors[0].new_full((rows, *shape), fill)
+    start = 0
+    for tensor in tensors:
+        size = int(tensor.shape[0])
+        output[(slice(start, start + size), *(slice(0, n) for n in tensor.shape[1:]))] = tensor
+        start += size
+    return output
+
+
+FUSED_COVER_ELEMENT_BUDGET = 1 << 20
+"""Largest padded ``records x rows x actions x species`` of one fused selector call.
+
+Padding goes to the largest part in each axis, and the action encoder expands that
+product by its hidden width, so a mixed batch is fused in chunks of parts of similar
+shape whose padded size stays within this budget (a part over it is one chunk).
+"""
+
+
+def _cover_chunks(shapes: Sequence[tuple[int, int, int, int]], budget: int) -> list[list[int]]:
+    """Greedy chunks of part indices, parts ordered by shape, each within ``budget``.
+
+    ``shapes`` holds ``(records, rows, actions, species)`` per part.
+    """
+
+    order = sorted(range(len(shapes)), key=lambda index: shapes[index][1:])
+    chunks: list[list[int]] = []
+    current: list[int] = []
+    size = (0, 0, 0, 0)
+    for index in order:
+        records, rows, actions, species = shapes[index]
+        grown = (size[0] + records, max(size[1], rows), max(size[2], actions),
+                 max(size[3], species))
+        if current and grown[0] * grown[1] * grown[2] * grown[3] > budget:
+            chunks.append(current)
+            current, grown = [], (records, rows, actions, species)
+        current.append(index)
+        size = grown
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def _fused_cover_inputs(parts: Sequence[_CoverInputs]) -> tuple[_CoverInputs, Tensor]:
+    """The parts' selector inputs as one padded batch, and its real-row mask ``[B, R]``."""
+
+    legal = _padded_cat([item.candidate_legal for item in parts], fill=False)
+    real = _padded_cat(
+        [torch.ones(item.row_targets.shape, dtype=torch.bool, device=legal.device)
+         for item in parts],
+        fill=False,
+    )
+    legal[..., 0] |= ~real  # one legal action, the zero target, on every padded row
+    fused = _CoverInputs(
+        numbers=_padded_cat([item.numbers for item in parts]),
+        counts=_padded_cat([item.counts for item in parts]),
+        group_targets=torch.cat([item.group_targets for item in parts]),
+        row_features=_padded_cat([item.row_features for item in parts]),
+        selected_actions=_padded_cat([item.selected_actions for item in parts]),
+        candidates=_padded_cat([item.candidates for item in parts]),
+        candidate_legal=legal,
+        row_targets=_padded_cat([item.row_targets for item in parts]),
+    )
+    return fused, real
+
+
+def _suffix_oracle(
+    composition: Composition, nu: int, setting: SpaceGroupSetting
+) -> SuffixReachability:
+    """The exact suffix oracle the training targets and the sampler use."""
+
+    return SuffixReachability(composition, nu, canonical_rows(setting))
 
 
 def _strictly_better(logits: Tensor, targets: Tensor, legal: Tensor) -> Tensor:
@@ -423,6 +587,103 @@ class ExactBatchCrystallographicAudit:
         )
 
 
+def _structure_mean(per_sample: Tensor, weights: Tensor | None) -> Tensor:
+    """Per-structure mean, weighted by the declared search measure when given."""
+
+    if weights is not None:
+        return (weights * per_sample).mean()
+    return per_sample.mean()
+
+
+@dataclass(frozen=True, slots=True)
+class GeometryValidationTerms:
+    """Batch means of :meth:`CrystalAtlasTrainingObjective.geometry_validation_terms`."""
+
+    cfm_regression: Tensor
+    cfm_sampled: Tensor
+    cfm_rao_blackwell: Tensor
+
+
+COMPOSITION_BATCHINGS: tuple[str, ...] = ("per-part-v1", "fused-v1")
+"""How the composition loss of a mixed batch is evaluated.
+
+``per-part-v1`` (default): one network call per topology part, combined as the
+record-weighted mean of the part means.  ``fused-v1`` (opt-in): one call over every
+record, padded as ``CompositionTokenCodec.collate`` pads.  The composition model does
+not see the topology, so the per-record losses and their mean are the same quantity;
+only the floating-point rounding of the batched network call differs.
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class _FusedCompositionSupervision:
+    token_ids: np.ndarray
+    token_types: np.ndarray
+    legal_mask: np.ndarray
+    sequence_mask: np.ndarray
+    sample_weights: np.ndarray
+
+
+@dataclass(frozen=True, slots=True)
+class _FusedSampleWeights:
+    sample_weights: np.ndarray
+
+
+@dataclass(frozen=True, slots=True)
+class _FusedCompositionBatch:
+    """What :meth:`CrystalAtlasTrainingObjective._composition_loss` reads, for all parts."""
+
+    record_ids: tuple[str, ...]
+    measure: TrainingMeasure
+    composition: _FusedCompositionSupervision
+    cover: _FusedSampleWeights
+
+
+def _fused_composition_batch(batch: MixedTrainingBatch) -> _FusedCompositionBatch:
+    """Every part's composition supervision in one batch (``fused-v1``).
+
+    Records keep the order of the parts.  Positions beyond a part's own padded length
+    get the codec's padding: the EOS id and type, EOS alone legal, outside the sequence
+    mask; positions inside it are copied unchanged.
+    """
+
+    parts = [part.composition for part in batch.parts]
+    length = max(item.token_ids.shape[1] for item in parts)
+    rows = sum(item.token_ids.shape[0] for item in parts)
+    vocabulary = parts[0].legal_mask.shape[2]
+    eos_id, eos_type = CompositionTokenCodec.eos_id, CompositionTokenCodec.eos_type
+    token_ids = np.full((rows, length), eos_id, dtype=np.int64)
+    token_types = np.full((rows, length), eos_type, dtype=np.int64)
+    legal = np.zeros((rows, length, vocabulary), dtype=bool)
+    sequence = np.zeros((rows, length), dtype=bool)
+    start = 0
+    for item in parts:
+        count, width = item.token_ids.shape
+        if item.legal_mask.shape != (count, width, vocabulary):
+            raise InvariantViolation("mixed batch parts disagree on the composition codec")
+        block = slice(start, start + count)
+        token_ids[block, :width] = item.token_ids
+        token_types[block, :width] = item.token_types
+        legal[block, :width] = item.legal_mask
+        legal[block, width:, eos_id] = True
+        sequence[block, :width] = item.sequence_mask
+        start += count
+    return _FusedCompositionBatch(
+        record_ids=tuple(record for part in batch.parts for record in part.record_ids),
+        measure=batch.parts[0].measure,
+        composition=_FusedCompositionSupervision(
+            token_ids=token_ids,
+            token_types=token_types,
+            legal_mask=legal,
+            sequence_mask=sequence,
+            sample_weights=np.concatenate([item.sample_weights for item in parts]),
+        ),
+        cover=_FusedSampleWeights(
+            np.concatenate([part.cover.sample_weights for part in batch.parts])
+        ),
+    )
+
+
 def _as_tensor(value: np.ndarray, *, device: Any, dtype: Any) -> Tensor:
     # Stored batches are deliberately read-only.  ``torch.as_tensor`` aliases
     # NumPy memory and emits an undefined-behaviour warning for such arrays;
@@ -446,9 +707,25 @@ class CrystalAtlasTrainingObjective:
         *,
         dequantization: CFMDequantization | None = None,
         block_weights: CFMBlockWeights | None = None,
+        composition_batching: str = "per-part-v1",
+        cover_batching: str = "per-part-v1",
+        geometry_path_batching: str = "per-record-v1",
     ) -> None:
         if not isinstance(model, CrystalAtlasModel):
             raise TypeError("model must be a CrystalAtlasModel")
+        if composition_batching not in COMPOSITION_BATCHINGS:
+            raise DomainError(f"composition_batching must be one of {COMPOSITION_BATCHINGS}")
+        self.composition_batching = composition_batching
+        if cover_batching not in COVER_BATCHINGS:
+            raise DomainError(f"cover_batching must be one of {COVER_BATCHINGS}")
+        self.cover_batching = cover_batching
+        if geometry_path_batching not in GEOMETRY_PATH_BATCHINGS:
+            raise DomainError(
+                f"geometry_path_batching must be one of {GEOMETRY_PATH_BATCHINGS}"
+            )
+        self.geometry_path_batching = geometry_path_batching
+        # One validated (device, dtype) per objective call, not one per part.
+        self._call_device_dtype: tuple[Any, Any] | None = None
         if not isinstance(data_measure, ObjectiveDataMeasure):
             raise TypeError("data_measure must be ObjectiveDataMeasure")
         if block_weights is not None and not isinstance(block_weights, CFMBlockWeights):
@@ -456,9 +733,26 @@ class CrystalAtlasTrainingObjective:
         self.model = model
         self.data_measure = data_measure
         self.dequantization = dequantization or CFMDequantization()
+        gain_sigma = model.scientific_config.model.geometry_lattice_gain_sigma
+        if gain_sigma is not None and gain_sigma != self.dequantization.sigma_lattice:
+            # exact-bound-v1 (review 2026-11-20, C4) is matched to the law's sigma_z.
+            raise DomainError(
+                f"geometry_lattice_gain_sigma {gain_sigma!r} differs from the CFM "
+                f"sigma_lattice {self.dequantization.sigma_lattice!r}"
+            )
         self.block_weights = block_weights or CFMBlockWeights()
         self._device_dtype()
         self._geometry = LearnedCrystalGenerator(model, allow_untrained=True)
+        # group-first-v1 supports G(c), M(g, c) by composition (exact, bounded LRU).
+        self._group_first_memo: OrderedDict[
+            Composition, Mapping[int, tuple[SpaceGroupSetting, tuple[int, ...]]]
+        ] = OrderedDict()
+
+    @property
+    def group_first(self) -> bool:
+        """Whether the cover loss uses the ``group-first-v1`` factorization (review C2)."""
+
+        return self.model.cover_selector.config.factorization == GROUP_FIRST
 
     @property
     def contract(self) -> dict[str, object]:
@@ -477,6 +771,14 @@ class CrystalAtlasTrainingObjective:
         }
         if not self.block_weights.is_unity:  # legacy contract unchanged
             contract["block_weights"] = self.block_weights.to_dict()
+        if self.group_first:  # legacy contract unchanged
+            contract["cover_factorization"] = "group-first-v1"
+        if self.composition_batching != "per-part-v1":  # legacy contract unchanged
+            contract["composition_batching"] = self.composition_batching
+        if self.cover_batching != "per-part-v1":  # legacy contract unchanged
+            contract["cover_batching"] = self.cover_batching
+        if self.geometry_path_batching != "per-record-v1":  # legacy contract unchanged
+            contract["geometry_path_batching"] = self.geometry_path_batching
         return contract
 
     @property
@@ -490,6 +792,8 @@ class CrystalAtlasTrainingObjective:
         return sha256(payload.encode("utf-8")).hexdigest()
 
     def _device_dtype(self) -> tuple[Any, Any]:
+        if self._call_device_dtype is not None:
+            return self._call_device_dtype
         parameters = tuple(self.model.parameters())
         if not parameters:
             raise DomainError("training objective model has no parameters")
@@ -544,7 +848,7 @@ class CrystalAtlasTrainingObjective:
             batch.composition.sample_weights,
         )
 
-    def _cover_logits(self, module: Any, batch: TrainingBatch) -> _CoverLogits:
+    def _cover_inputs(self, batch: TrainingBatch) -> _CoverInputs:
         if batch.measure not in _STRUCTURE_MEASURES:
             raise DomainError("cover training requires a structure measure")
         device, dtype = self._device_dtype()
@@ -552,7 +856,6 @@ class CrystalAtlasTrainingObjective:
         cover = batch.cover
         numbers = _as_tensor(composition.atomic_numbers, device=device, dtype=torch.long)
         counts = _as_tensor(composition.reduced_counts, device=device, dtype=dtype)
-        nu_targets = _as_tensor(cover.nu_target_indices, device=device, dtype=torch.long)
         group_targets = _as_tensor(cover.group_target_indices, device=device, dtype=torch.long)
         setting = self.model.catalogue.get(batch.bucket_key.topology.space_group)
         row_specs = canonical_rows(setting)
@@ -570,13 +873,33 @@ class CrystalAtlasTrainingObjective:
             .unsqueeze(0)
             .expand(numbers.shape[0], -1, -1)
         )
-        nu_legal = _as_tensor(cover.nu_legal_mask, device=device, dtype=torch.bool)
-        group_legal = _as_tensor(cover.group_legal_mask, device=device, dtype=torch.bool)
         candidate_legal = _as_tensor(
             cover.candidate_legal_mask, device=device, dtype=torch.bool
         )
-        selected_actions = _as_tensor(cover.selected_actions, device=device, dtype=dtype)
-        candidates = _as_tensor(cover.candidate_actions, device=device, dtype=dtype)
+        return _CoverInputs(
+            numbers=numbers,
+            counts=counts,
+            group_targets=group_targets,
+            row_features=row_features,
+            selected_actions=_as_tensor(cover.selected_actions, device=device, dtype=dtype),
+            candidates=_as_tensor(cover.candidate_actions, device=device, dtype=dtype),
+            candidate_legal=candidate_legal,
+            row_targets=_as_tensor(
+                cover.selected_action_indices, device=device, dtype=torch.long
+            ),
+        )
+
+    def _cover_logits(self, module: Any, batch: TrainingBatch) -> _CoverLogits:
+        inputs = self._cover_inputs(batch)
+        device, _ = self._device_dtype()
+        cover = batch.cover
+        numbers, counts = inputs.numbers, inputs.counts
+        group_targets, row_features = inputs.group_targets, inputs.row_features
+        selected_actions, candidates = inputs.selected_actions, inputs.candidates
+        candidate_legal = inputs.candidate_legal
+        nu_targets = _as_tensor(cover.nu_target_indices, device=device, dtype=torch.long)
+        nu_legal = _as_tensor(cover.nu_legal_mask, device=device, dtype=torch.bool)
+        group_legal = _as_tensor(cover.group_legal_mask, device=device, dtype=torch.bool)
         nu_logits, group_logits, row_logits = module(
             numbers,
             counts,
@@ -589,18 +912,167 @@ class CrystalAtlasTrainingObjective:
             group_legal_mask=group_legal,
             candidate_legal_mask=candidate_legal,
         )
-        row_targets = _as_tensor(cover.selected_action_indices, device=device, dtype=torch.long)
         return _CoverLogits(
             nu_logits=nu_logits,
             group_logits=group_logits,
             row_logits=row_logits,
             nu_targets=nu_targets,
             group_targets=group_targets,
-            row_targets=row_targets,
+            row_targets=inputs.row_targets,
             nu_legal=nu_legal,
             group_legal=group_legal,
             row_legal=candidate_legal,
         )
+
+    def _group_first_support(
+        self, composition: Composition
+    ) -> Mapping[int, tuple[SpaceGroupSetting, tuple[int, ...]]]:
+        """``{g - 1: (setting, M(g, c))}`` over ``G(c)``, memoized (review C2).
+
+        The sampler's own legality functions on the live catalogue, atom bound
+        and ``nu`` vocabulary, so training and sampling normalize over one support.
+        """
+
+        support = self._group_first_memo.get(composition)
+        if support is not None:
+            self._group_first_memo.move_to_end(composition)
+            return support
+        settings = tuple(
+            sorted(
+                self.model.catalogue.settings.values(),
+                key=lambda value: value.international_number,
+            )
+        )
+        bound = self.model.scientific_config.domain.atom_bound
+        max_formula_units = self.model.cover_selector.config.num_nu_choices
+        table: dict[int, tuple[SpaceGroupSetting, tuple[int, ...]]] = {}
+        for setting in settings:
+            multipliers = legal_multipliers(
+                composition,
+                setting,
+                max_formula_units=max_formula_units,
+                bound=bound,
+                oracle=_suffix_oracle,
+            )
+            if multipliers:
+                table[setting.international_number - 1] = (setting, multipliers)
+        support = MappingProxyType(table)
+        self._group_first_memo[composition] = support
+        if len(self._group_first_memo) > AUDIT_MEMO_SIZE:
+            self._group_first_memo.popitem(last=False)
+        return support
+
+    def _group_first_targets(
+        self, batch: TrainingBatch
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """``G(c)`` masks, ``M(g*, c)`` masks and targets ``m* - 1 = nu*/I_g* - 1``.
+
+        The live support must reproduce the stored ``nu``-first masks exactly:
+        ``{I_g m : g in G(c), m in M(g, c)}`` is the stored ``nu`` set and
+        ``{g : nu* = I_g m, m in M(g, c)}`` the stored group set, else
+        ``InvariantViolation`` (for example data compiled under another bound).
+        """
+
+        cover = batch.cover
+        species = batch.composition.atomic_numbers
+        coefficients = batch.composition.reduced_counts
+        setting = self.model.catalogue.get(batch.bucket_key.topology.space_group)
+        target_group = setting.international_number - 1
+        size = cover.nu.shape[0]
+        group_masks = np.zeros(cover.group_legal_mask.shape, dtype=np.bool_)
+        multiplier_masks = np.zeros(cover.nu_legal_mask.shape, dtype=np.bool_)
+        targets = np.zeros((size,), dtype=np.int64)
+        for index in range(size):
+            if int(cover.group_target_indices[index]) != target_group:
+                raise InvariantViolation("cover group target disagrees with its topology")
+            composition = Composition(
+                tuple(
+                    zip(
+                        species[index].tolist(), coefficients[index].tolist(), strict=True
+                    )
+                )
+            )
+            support = self._group_first_support(composition)
+            nu = int(cover.nu[index])
+            pairs = {
+                (value.centering_index * multiplier, group)
+                for group, (value, multipliers) in support.items()
+                for multiplier in multipliers
+            }
+            stored_nu = {int(value) + 1 for value in np.flatnonzero(cover.nu_legal_mask[index])}
+            stored_groups = {
+                int(value) for value in np.flatnonzero(cover.group_legal_mask[index])
+            }
+            if {pair[0] for pair in pairs} != stored_nu or {
+                group for value, group in pairs if value == nu
+            } != stored_groups:
+                raise InvariantViolation(
+                    "the group-first support disagrees with the stored nu-first masks"
+                )
+            for group in support:
+                group_masks[index, group] = True
+            for multiplier in support[target_group][1]:
+                multiplier_masks[index, multiplier - 1] = True
+            targets[index] = centring_multiplier(nu, setting.centering_index) - 1
+        return group_masks, multiplier_masks, targets
+
+    def _group_first_cover_logits(
+        self, module: Any, batch: TrainingBatch
+    ) -> _GroupFirstCoverLogits:
+        inputs = self._cover_inputs(batch)
+        device, _ = self._device_dtype()
+        group_masks, multiplier_masks, multiplier_targets = self._group_first_targets(batch)
+        group_legal = _as_tensor(group_masks, device=device, dtype=torch.bool)
+        multiplier_legal = _as_tensor(multiplier_masks, device=device, dtype=torch.bool)
+        multipliers = _as_tensor(multiplier_targets, device=device, dtype=torch.long)
+        group_logits, multiplier_logits, row_logits = module(
+            inputs.numbers,
+            inputs.counts,
+            None,
+            inputs.group_targets,
+            inputs.row_features,
+            inputs.selected_actions,
+            inputs.candidates,
+            group_legal_mask=group_legal,
+            candidate_legal_mask=inputs.candidate_legal,
+            multiplier_target_indices=multipliers,
+            multiplier_legal_mask=multiplier_legal,
+        )
+        return _GroupFirstCoverLogits(
+            group_logits=group_logits,
+            multiplier_logits=multiplier_logits,
+            row_logits=row_logits,
+            group_targets=inputs.group_targets,
+            multiplier_targets=multipliers,
+            row_targets=inputs.row_targets,
+            group_legal=group_legal,
+            multiplier_legal=multiplier_legal,
+            row_legal=inputs.candidate_legal,
+        )
+
+    @staticmethod
+    def _group_first_factor_nll(terms: _GroupFirstCoverLogits) -> tuple[Tensor, Tensor, Tensor]:
+        """``(-log p(g | c), -log p(m | g, c), -sum_r log p(a_r | a_<r, g, m, c))``."""
+
+        group_nll = exact_finite_action_nll(
+            terms.group_logits,
+            terms.group_targets,
+            legal_actions=terms.group_legal,
+            reduction="none",
+        )
+        multiplier_nll = exact_finite_action_nll(
+            terms.multiplier_logits,
+            terms.multiplier_targets,
+            legal_actions=terms.multiplier_legal,
+            reduction="none",
+        )
+        row_nll = exact_finite_action_nll(
+            terms.row_logits,
+            terms.row_targets,
+            legal_actions=terms.row_legal,
+            reduction="none",
+        ).sum(dim=-1)
+        return group_nll, multiplier_nll, row_nll
 
     @staticmethod
     def _cover_factor_nll(terms: _CoverLogits) -> tuple[Tensor, Tensor, Tensor]:
@@ -634,6 +1106,10 @@ class CrystalAtlasTrainingObjective:
 
         if not isinstance(batch, TrainingBatch):
             raise TypeError("cover factor terms are defined for one TrainingBatch")
+        if self.group_first:
+            raise DomainError(
+                "a group-first-v1 selector has no nu factor; use group_first_cover_factor_terms"
+            )
         terms = self._cover_logits(module, batch)
         nu_nll, group_nll, row_nll = self._cover_factor_nll(terms)
         dtype = nu_nll.dtype
@@ -652,9 +1128,50 @@ class CrystalAtlasTrainingObjective:
             row_errors=(row_best > 0).sum(dim=-1),
         )
 
+    def group_first_cover_factor_terms(
+        self, module: Any, batch: TrainingBatch
+    ) -> GroupFirstCoverFactorTerms:
+        """Per-structure ``group``, ``multiplier`` and ``row`` terms (``group-first-v1``).
+
+        The same teacher-forced pass as the cover loss: the three negative
+        log-likelihoods add up to the per-structure loss the cover phase minimizes.
+        """
+
+        if not isinstance(batch, TrainingBatch):
+            raise TypeError("cover factor terms are defined for one TrainingBatch")
+        if not self.group_first:
+            raise DomainError("group-first factor terms need a group-first-v1 selector")
+        terms = self._group_first_cover_logits(module, batch)
+        group_nll, multiplier_nll, row_nll = self._group_first_factor_nll(terms)
+        dtype = group_nll.dtype
+        row_best = _strictly_better(terms.row_logits, terms.row_targets, terms.row_legal)
+        return GroupFirstCoverFactorTerms(
+            group_nll=group_nll,
+            multiplier_nll=multiplier_nll,
+            row_nll=row_nll,
+            group_reference=terms.group_legal.sum(dim=-1).to(dtype=dtype).log(),
+            multiplier_reference=terms.multiplier_legal.sum(dim=-1).to(dtype=dtype).log(),
+            row_reference=terms.row_legal.sum(dim=-1).to(dtype=dtype).log().sum(dim=-1),
+            group_rank=_strictly_better(
+                terms.group_logits, terms.group_targets, terms.group_legal
+            ),
+            multiplier_rank=_strictly_better(
+                terms.multiplier_logits, terms.multiplier_targets, terms.multiplier_legal
+            ),
+            row_errors=(row_best > 0).sum(dim=-1),
+        )
+
     def _cover_loss(self, module: Any, batch: TrainingBatch) -> Tensor:
-        nu_nll, group_nll, row_nll = self._cover_factor_nll(self._cover_logits(module, batch))
-        per_structure = nu_nll + group_nll + row_nll
+        if self.group_first:
+            group_nll, multiplier_nll, row_nll = self._group_first_factor_nll(
+                self._group_first_cover_logits(module, batch)
+            )
+            per_structure = group_nll + multiplier_nll + row_nll
+        else:
+            nu_nll, group_nll, row_nll = self._cover_factor_nll(
+                self._cover_logits(module, batch)
+            )
+            per_structure = nu_nll + group_nll + row_nll
         cover = batch.cover
         weights = _as_tensor(
             cover.sample_weights, device=per_structure.device, dtype=per_structure.dtype
@@ -666,7 +1183,124 @@ class CrystalAtlasTrainingObjective:
             raise InvariantViolation("structure-cover weights are not unity")
         return per_structure.mean()
 
+    def _fused_cover_loss(self, module: Any, batch: MixedTrainingBatch) -> Tensor:
+        """``cover_batching="fused-v1"``: fused selector calls over the parts of a batch.
+
+        Parts are fused in chunks of similar shape within ``FUSED_COVER_ELEMENT_BUDGET``
+        (:func:`_cover_chunks`); the loss is the mean over every record, which does not
+        depend on the chunking or the order of the records.
+        """
+
+        parts = batch.parts
+        inputs = [self._cover_inputs(part) for part in parts]
+        shapes = [tuple(int(n) for n in item.candidates.shape) for item in inputs]
+        terms, weights = [], []
+        for chunk in _cover_chunks(shapes, FUSED_COVER_ELEMENT_BUDGET):  # type: ignore[arg-type]
+            values, chunk_weights = self._fused_cover_terms(
+                module, [parts[index] for index in chunk], [inputs[index] for index in chunk]
+            )
+            terms.append(values)
+            weights.append(chunk_weights)
+        per_structure, weight = torch.cat(terms), torch.cat(weights)
+        if parts[0].measure is TrainingMeasure.SYSTEM_FORMULA_POLYMORPH:
+            for part in parts:
+                self._require_search_weights(part)
+            return (weight * per_structure).mean()
+        if not bool(torch.all(weight == 1.0).item()):
+            raise InvariantViolation("structure-cover weights are not unity")
+        return per_structure.mean()
+
+    def _fused_cover_terms(
+        self, module: Any, parts: Sequence[TrainingBatch], part_inputs: Sequence[_CoverInputs]
+    ) -> tuple[Tensor, Tensor]:
+        """Per-record cover NLLs and weights of one fused chunk of parts."""
+
+        device, _ = self._device_dtype()
+        inputs, _ = _fused_cover_inputs(part_inputs)
+
+        def stacked(values: Sequence[np.ndarray], dtype: Any) -> Tensor:
+            return torch.cat(
+                [_as_tensor(value, device=device, dtype=dtype) for value in values]
+            )
+
+        if self.group_first:
+            targets = [self._group_first_targets(part) for part in parts]
+            group_legal = stacked([item[0] for item in targets], torch.bool)
+            multiplier_legal = stacked([item[1] for item in targets], torch.bool)
+            multipliers = stacked([item[2] for item in targets], torch.long)
+            group_logits, multiplier_logits, row_logits = module(
+                inputs.numbers,
+                inputs.counts,
+                None,
+                inputs.group_targets,
+                inputs.row_features,
+                inputs.selected_actions,
+                inputs.candidates,
+                group_legal_mask=group_legal,
+                candidate_legal_mask=inputs.candidate_legal,
+                multiplier_target_indices=multipliers,
+                multiplier_legal_mask=multiplier_legal,
+            )
+            first, second, rows = self._group_first_factor_nll(
+                _GroupFirstCoverLogits(
+                    group_logits=group_logits,
+                    multiplier_logits=multiplier_logits,
+                    row_logits=row_logits,
+                    group_targets=inputs.group_targets,
+                    multiplier_targets=multipliers,
+                    row_targets=inputs.row_targets,
+                    group_legal=group_legal,
+                    multiplier_legal=multiplier_legal,
+                    row_legal=inputs.candidate_legal,
+                )
+            )
+        else:
+            nu_targets = stacked([part.cover.nu_target_indices for part in parts], torch.long)
+            nu_legal = stacked([part.cover.nu_legal_mask for part in parts], torch.bool)
+            group_legal = stacked([part.cover.group_legal_mask for part in parts], torch.bool)
+            nu_logits, group_logits, row_logits = module(
+                inputs.numbers,
+                inputs.counts,
+                nu_targets,
+                inputs.group_targets,
+                inputs.row_features,
+                inputs.selected_actions,
+                inputs.candidates,
+                nu_legal_mask=nu_legal,
+                group_legal_mask=group_legal,
+                candidate_legal_mask=inputs.candidate_legal,
+            )
+            first, second, rows = self._cover_factor_nll(
+                _CoverLogits(
+                    nu_logits=nu_logits,
+                    group_logits=group_logits,
+                    row_logits=row_logits,
+                    nu_targets=nu_targets,
+                    group_targets=inputs.group_targets,
+                    row_targets=inputs.row_targets,
+                    nu_legal=nu_legal,
+                    group_legal=group_legal,
+                    row_legal=inputs.candidate_legal,
+                )
+            )
+        per_structure = first + second + rows
+        weights = torch.cat(
+            [
+                _as_tensor(part.cover.sample_weights, device=device, dtype=per_structure.dtype)
+                for part in parts
+            ]
+        )
+        return per_structure, weights
+
     def _geometry_loss(self, module: Any, batch: TrainingBatch) -> Tensor:
+        result, weights = self._geometry_result(module, batch, self.dequantization.cfm_target)
+        return _structure_mean(result.loss.per_sample, weights)
+
+    def _geometry_result(
+        self, module: Any, batch: TrainingBatch, cfm_target: str
+    ) -> tuple[Any, Tensor | None]:
+        """The packed CFM objective of one batch and its search weights (``None``: unity)."""
+
         if batch.measure not in _STRUCTURE_MEASURES:
             raise DomainError("geometry training requires a structure measure")
         device, dtype = self._device_dtype()
@@ -694,14 +1328,23 @@ class CrystalAtlasTrainingObjective:
             block_weights=self.block_weights.as_tuple(),
             basis_augmentation=self.dequantization.basis_augmentation,
             basis_augmentation_probability=self.dequantization.basis_augmentation_probability,
+            cfm_target=cfm_target,
         )
         if result.loss.per_sample.shape != (batch_size,):
             raise InvariantViolation("packed CFM returned the wrong per-sample shape")
-        if search:
-            return (weights * result.loss.per_sample).mean()
-        return result.loss.per_sample.mean()
+        return result, weights if search else None
 
     def _geometry_loss_mixed(self, module: Any, batch: MixedTrainingBatch) -> Tensor:
+        result, weights = self._geometry_result_mixed(
+            module, batch, self.dequantization.cfm_target
+        )
+        return _structure_mean(result.loss.per_sample, weights)
+
+    def _geometry_result_mixed(
+        self, module: Any, batch: MixedTrainingBatch, cfm_target: str
+    ) -> tuple[Any, Tensor | None]:
+        """The padded CFM objective of one mixed batch and its search weights."""
+
         if batch.measure not in _STRUCTURE_MEASURES:
             raise DomainError("geometry training requires a structure measure")
         device, dtype = self._device_dtype()
@@ -731,12 +1374,62 @@ class CrystalAtlasTrainingObjective:
             block_weights=self.block_weights.as_tuple(),
             basis_augmentation=self.dequantization.basis_augmentation,
             basis_augmentation_probability=self.dequantization.basis_augmentation_probability,
+            cfm_target=cfm_target,
+            path_batching=self.geometry_path_batching,
         )
         if result.loss.per_sample.shape != (len(scaffolds),):
             raise InvariantViolation("padded CFM returned the wrong per-sample shape")
-        if search:
-            return (torch.cat(part_weights) * result.loss.per_sample).mean()
-        return result.loss.per_sample.mean()
+        return result, torch.cat(part_weights) if search else None
+
+    def geometry_validation_terms(
+        self, models: ComponentModels, batch: TrainingBatch | MixedTrainingBatch
+    ) -> GeometryValidationTerms:
+        """The sampled and the Rao--Blackwellized CFM risks of one batch, one set of draws.
+
+        Review 2026-11-20, M2.  The objective is evaluated once under
+        ``rao-blackwell-v1``, which makes the same draws as ``sampled-v1``; the
+        sampled loss of that call is bitwise the ``cfm_regression`` that
+        ``self(models, batch, TrainingPhase.GEOMETRY)`` returns from the same
+        random state under ``sampled-v1``.  With ``X = (t, q_t, c)`` and the record
+        ``m``,
+
+            cfm_sampled       = mean ||v(X) - U||_W^2,
+            cfm_rao_blackwell = mean ||v(X) - E[U | X, m]||_W^2,
+
+        whose expectations differ by ``E ||U - E[U | X, m]||_W^2`` for every field.
+        The second has no base or kernel draw noise (exact under ``fractional-v1``;
+        under ``cartesian-v2`` the torus target is the single-site estimator, so it
+        keeps that estimator's smaller variance).  ``cfm_regression`` is the one the
+        objective trains on.
+        """
+
+        if not isinstance(models, ComponentModels):
+            raise TypeError("models must be ComponentModels")
+        if models.root is not self.model:
+            raise DomainError(
+                "training objective and trainer must reference the identical root model"
+            )
+        if not isinstance(batch, (TrainingBatch, MixedTrainingBatch)):
+            raise TypeError("batch must be a TrainingBatch or MixedTrainingBatch")
+        if batch.dataset_fingerprint != self.data_measure.dataset_fingerprint:
+            raise DomainError(
+                "training batch and objective population measure reference different datasets"
+            )
+        if isinstance(batch, MixedTrainingBatch):
+            result, weights = self._geometry_result_mixed(
+                models.geometry, batch, "rao-blackwell-v1"
+            )
+        else:
+            result, weights = self._geometry_result(models.geometry, batch, "rao-blackwell-v1")
+        if result.sampled_loss is None:  # pragma: no cover - static contract
+            raise InvariantViolation("the conditional objective returned no sampled loss")
+        sampled = _structure_mean(result.sampled_loss.per_sample, weights)
+        conditional = _structure_mean(result.loss.per_sample, weights)
+        rao_blackwell = self.dequantization.cfm_target == "rao-blackwell-v1"
+        trained = conditional if rao_blackwell else sampled
+        return GeometryValidationTerms(
+            cfm_regression=trained, cfm_sampled=sampled, cfm_rao_blackwell=conditional
+        )
 
     def _mixed_losses(
         self, models: ComponentModels, batch: MixedTrainingBatch, phase: TrainingPhase
@@ -759,9 +1452,17 @@ class CrystalAtlasTrainingObjective:
         cover_nll = None
         cfm = None
         if phase in (TrainingPhase.COMPOSITION, TrainingPhase.JOINT):
-            composition_nll = combined(self._composition_loss, models.composition)
+            if self.composition_batching == "fused-v1" and len(batch.parts) > 1:
+                composition_nll = self._composition_loss(
+                    models.composition, _fused_composition_batch(batch)
+                )
+            else:
+                composition_nll = combined(self._composition_loss, models.composition)
         if phase in (TrainingPhase.COVER, TrainingPhase.JOINT):
-            cover_nll = combined(self._cover_loss, models.cover)
+            if self.cover_batching == "fused-v1" and len(batch.parts) > 1:
+                cover_nll = self._fused_cover_loss(models.cover, batch)
+            else:
+                cover_nll = combined(self._cover_loss, models.cover)
         if phase in (TrainingPhase.GEOMETRY, TrainingPhase.JOINT):
             cfm = self._geometry_loss_mixed(models.geometry, batch)
         return ComponentLosses(
@@ -791,8 +1492,18 @@ class CrystalAtlasTrainingObjective:
             )
         if not isinstance(phase, TrainingPhase):
             raise TypeError("phase must be a TrainingPhase")
-        if isinstance(batch, MixedTrainingBatch):
-            return self._mixed_losses(models, batch, phase)
+        self._call_device_dtype = None
+        self._call_device_dtype = self._device_dtype()
+        try:
+            if isinstance(batch, MixedTrainingBatch):
+                return self._mixed_losses(models, batch, phase)
+            return self._bucket_losses(models, batch, phase)
+        finally:
+            self._call_device_dtype = None
+
+    def _bucket_losses(
+        self, models: ComponentModels, batch: TrainingBatch, phase: TrainingPhase
+    ) -> ComponentLosses:
         composition_nll = None
         cover_nll = None
         cfm = None
@@ -811,10 +1522,13 @@ class CrystalAtlasTrainingObjective:
 
 
 __all__ = [
+    "COMPOSITION_BATCHINGS",
+    "COVER_BATCHINGS",
     "CFMBlockWeights",
     "CFMDequantization",
     "CoverFactorTerms",
     "CrystalAtlasTrainingObjective",
     "ExactBatchCrystallographicAudit",
+    "GeometryValidationTerms",
     "ObjectiveDataMeasure",
 ]

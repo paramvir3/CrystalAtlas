@@ -8,7 +8,7 @@ are intentionally absent: one flow call always remains inside one fixed cover.
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from ._optional import require_torch
@@ -226,6 +226,115 @@ def conditional_flow_path(
         )
 
 
+def conditional_flow_paths_padded(
+    z_start: Sequence[Tensor],
+    eta_start: Sequence[Tensor],
+    z_end: Sequence[Tensor],
+    eta_end: Sequence[Tensor],
+    time: Tensor,
+    period_bases: Sequence[Tensor],
+    *,
+    torus_actions: Sequence[Tensor | None],
+    torus_translations: Sequence[Tensor | None],
+) -> list[CFMPathSample]:
+    """:func:`conditional_flow_path` of ``B`` records of different dimensions at once.
+
+    Each record keeps its own period basis, action and translation; ``time`` is ``[B]``.
+    Lattice coordinates are zero-padded, and torus coordinates are zero-padded on an
+    identity-padded basis and action, which keep the padded slots at zero.  The bases
+    are validated once, row-wise (two host reads, instead of about ten per record in
+    the per-record path), and a record without an action or a translation is not
+    wrapped again, as in :func:`conditional_flow_path`.  The lattice part is the same
+    elementwise arithmetic; the torus part agrees with per-record calls to rounding
+    (``tests/test_batched_cfm_paths.py``).
+    """
+
+    batch = len(z_start)
+    lengths = {len(item) for item in (eta_start, z_end, eta_end, period_bases,
+                                      torus_actions, torus_translations)}
+    if not batch or lengths != {batch}:
+        raise ValueError("every record needs endpoints, a basis, an action and a translation")
+    dtype, device = z_start[0].dtype, z_start[0].device
+    times = torch.as_tensor(time, dtype=dtype, device=device)
+    if times.shape != (batch,):
+        raise ValueError("time must hold one value per record")
+    dims_z = [int(item.shape[-1]) for item in z_start]
+    dims_eta = [int(item.shape[-1]) for item in eta_start]
+    for index in range(batch):
+        d, e = dims_z[index], dims_eta[index]
+        if z_start[index].shape != (d,) or z_end[index].shape != (d,):
+            raise ValueError("z endpoints must be identical one-dimensional shapes")
+        if eta_start[index].shape != (e,) or eta_end[index].shape != (e,):
+            raise ValueError("eta endpoints must be identical one-dimensional shapes")
+        if period_bases[index].shape != (e, e):
+            raise ValueError("each period basis must be [D, D] for its record")
+        action = torus_actions[index]
+        if action is not None and (
+            action.shape != (e, e) or action.dtype != dtype or action.device != device
+        ):
+            raise ValueError("torus_action must be [D, D] with the state dtype and device")
+        shift = torus_translations[index]
+        if shift is not None and shift.shape[-1:] != (e,):
+            raise ValueError("torus_translation must end in the torus dimension")
+    width_z, width_eta = max(dims_z), max(dims_eta)
+
+    def rows(values: Sequence[Tensor], width: int) -> Tensor:
+        output = torch.zeros(batch, width, dtype=dtype, device=device)
+        for index, value in enumerate(values):
+            output[index, : value.shape[-1]] = value.to(dtype=dtype, device=device)
+        return output
+
+    def squares(values: Sequence[Tensor | None]) -> Tensor:
+        output = torch.eye(width_eta, dtype=dtype, device=device).repeat(batch, 1, 1)
+        for index, value in enumerate(values):
+            if value is not None:
+                size = value.shape[-1]
+                output[index, :size, :size] = value.to(dtype=dtype, device=device)
+        return output
+
+    def row_mask(flags: Sequence[bool]) -> Tensor:
+        return torch.tensor(flags, dtype=torch.bool, device=device)[:, None]
+
+    with torch.autocast(device_type=device.type, enabled=False):
+        z0, z1 = rows(z_start, width_z), rows(z_end, width_z)
+        eta0, eta1 = rows(eta_start, width_eta), rows(eta_end, width_eta)
+        basis = squares(period_bases)
+        validate_period_basis_rows(basis, batch, width_eta)
+        lift = wrap_half_open(_right_coordinates(eta1 - eta0, basis))
+        delta = torch.einsum("bi,bij->bj", lift, basis) if width_eta else lift
+        t = times[:, None]
+        z_current = (1.0 - t) * z0 + t * z1
+        eta_current = canonicalize_torus_validated(eta0 + t * delta, basis)
+        has_action = [action is not None for action in torus_actions]
+        if any(has_action):
+            action = squares(torus_actions)
+            if not bool(torch.isfinite(action).all().item()):
+                raise ValueError("torus_action must be finite")
+            moved = canonicalize_torus_validated(
+                torch.einsum("bi,bij->bj", eta_current, action), basis
+            )
+            eta_current = torch.where(row_mask(has_action), moved, eta_current)
+            delta = torch.where(
+                row_mask(has_action), torch.einsum("bi,bij->bj", delta, action), delta
+            )
+        has_shift = [shift is not None for shift in torus_translations]
+        if any(has_shift):
+            empty = torch.zeros(0, dtype=dtype, device=device)
+            shift = rows([empty if item is None else item for item in torus_translations],
+                         width_eta)
+            shifted = canonicalize_torus_validated(eta_current + shift, basis)
+            eta_current = torch.where(row_mask(has_shift), shifted, eta_current)
+        target_z = z1 - z0
+        return [
+            CFMPathSample(
+                state=FlowState(z=z_current[index, :d], eta=eta_current[index, :e]),
+                target_velocity=FlowVelocity(z=target_z[index, :d], eta=delta[index, :e]),
+                torus_delta=delta[index, :e],
+            )
+            for index, (d, e) in enumerate(zip(dims_z, dims_eta, strict=True))
+        ]
+
+
 def sample_product_base(
     z_dimension: int,
     period_basis: Tensor,
@@ -234,8 +343,14 @@ def sample_product_base(
     dtype: torch.dtype | None = None,
     device: torch.device | None = None,
     generator: torch.Generator | None = None,
+    period_basis_validated: bool = False,
 ) -> FlowState:
-    """Sample ``N(0,I) x Haar(R^d/Lambda)`` before residual-group averaging."""
+    """Sample ``N(0,I) x Haar(R^d/Lambda)`` before residual-group averaging.
+
+    ``period_basis_validated=True`` skips the basis check for a caller that has run
+    :func:`validate_period_basis` (or the row-wise check) on this basis; the draws
+    and the result are the same.
+    """
 
     if z_dimension < 0:
         raise ValueError("z_dimension must be nonnegative")
@@ -244,7 +359,8 @@ def sample_product_base(
     target_device = torch.device(device)
     eta_dimension = period_basis.shape[-1]
     with torch.autocast(device_type=target_device.type, enabled=False):
-        _validate_basis(period_basis, eta_dimension)
+        if not period_basis_validated:
+            _validate_basis(period_basis, eta_dimension)
         z = torch.randn(
             (*batch_shape, z_dimension),
             dtype=dtype,
@@ -271,6 +387,7 @@ def sample_dequantized_endpoint(
     generator: torch.Generator | None = None,
     torus_action: Tensor | None = None,
     eta_noise_transform: Tensor | None = None,
+    period_basis_validated: bool = False,
 ) -> FlowState:
     """Sample the Gaussian--wrapped-Gaussian (torus heat) endpoint kernel.
 
@@ -296,6 +413,40 @@ def sample_dequantized_endpoint(
     supplies the action once to ``conditional_flow_path``.
     """
 
+    return sample_dequantized_endpoint_and_noise(
+        z_data,
+        eta_data,
+        period_basis,
+        sigma_z=sigma_z,
+        sigma_eta=sigma_eta,
+        generator=generator,
+        torus_action=torus_action,
+        eta_noise_transform=eta_noise_transform,
+        period_basis_validated=period_basis_validated,
+    )[0]
+
+
+def sample_dequantized_endpoint_and_noise(
+    z_data: Tensor,
+    eta_data: Tensor,
+    period_basis: Tensor,
+    *,
+    sigma_z: float,
+    sigma_eta: float,
+    generator: torch.Generator | None = None,
+    torus_action: Tensor | None = None,
+    eta_noise_transform: Tensor | None = None,
+    period_basis_validated: bool = False,
+) -> tuple[FlowState, Tensor]:
+    """:func:`sample_dequantized_endpoint` and its unwrapped torus displacement ``xi``.
+
+    ``xi`` (``sigma_eta epsilon`` or ``epsilon @ T``) is the noise added to
+    ``eta_data`` before any action and before wrapping.  The wrapped endpoint does
+    not determine it; a target that conditions on part of the endpoint noise
+    (``crystalatlas.cfm_targets``, ``cartesian-v2``) needs it.  The draws and the
+    endpoint are those of :func:`sample_dequantized_endpoint`, bit for bit.
+    """
+
     if sigma_z <= 0.0 or sigma_eta <= 0.0:
         raise ValueError("the theorem-compatible dequantization scales are positive")
     if z_data.shape[:-1] != eta_data.shape[:-1]:
@@ -316,7 +467,7 @@ def sample_dequantized_endpoint(
             generator=generator,
         )
         if eta_noise_transform is None:
-            noisy_eta = eta_data + sigma_eta * eta_noise
+            displacement = sigma_eta * eta_noise
         else:
             transform = eta_noise_transform.to(dtype=eta_data.dtype, device=eta_data.device)
             dimension = eta_data.shape[-1]
@@ -326,13 +477,19 @@ def sample_dequantized_endpoint(
                 )
             if not bool(torch.isfinite(transform).all().item()):
                 raise ValueError("eta_noise_transform must be finite")
-            noisy_eta = eta_data + torch.matmul(eta_noise.unsqueeze(-2), transform).squeeze(-2)
+            displacement = torch.matmul(eta_noise.unsqueeze(-2), transform).squeeze(-2)
+        noisy_eta = eta_data + displacement
         if torus_action is not None:
             noisy_eta = torch.matmul(noisy_eta.unsqueeze(-2), torus_action).squeeze(-2)
-        return FlowState(
+        endpoint = FlowState(
             z=z_data + sigma_z * z_noise,
-            eta=canonicalize_torus(noisy_eta, period_basis),
+            eta=(
+                canonicalize_torus_validated(noisy_eta, period_basis)
+                if period_basis_validated
+                else canonicalize_torus(noisy_eta, period_basis)
+            ),
         )
+        return endpoint, displacement
 
 
 def _quadratic(vector: Tensor, matrix: Tensor) -> Tensor:
@@ -516,6 +673,34 @@ def _rk4_step(
         eta=(k1.eta + 2.0 * k2.eta + 2.0 * k3.eta + k4.eta) / 6.0,
     )
     return _wrapped_add(state, combined, step_size, period_basis)
+
+
+def anti_annealed_field(
+    field: Callable[[Tensor, Tensor, Tensor], object],
+    *,
+    lattice: float,
+    torus: float,
+) -> Callable[[Tensor, Tensor, Tensor], object]:
+    """The field ``(1 + s t) v_t`` per block: velocity anti-annealing (review 2026-12-06).
+
+    ``lattice`` scales the ``z`` block and ``torus`` the ``eta`` block.  The flow then
+    contracts toward the modes of the learned law, as FlowMM's inference anti-annealing
+    does, so its endpoint law is biased: it is a separate, declared sampler.  With both
+    scales zero the field itself is returned, so the default path is unchanged bit for
+    bit.
+    """
+
+    if lattice == 0.0 and torus == 0.0:
+        return field
+
+    def scaled(time: Tensor, z: Tensor, eta: Tensor) -> FlowVelocity:
+        velocity = _coerce_velocity(field(time, z, eta))
+        return FlowVelocity(
+            z=velocity.z * (1.0 + lattice * time),
+            eta=velocity.eta * (1.0 + torus * time),
+        )
+
+    return scaled
 
 
 def integrate_with_endpoint_estimate(

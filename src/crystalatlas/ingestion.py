@@ -45,6 +45,11 @@ from .algebra import (
 )
 from .catalogue import CertifiedCatalogue
 from .config import DomainConfig
+from .cover_labels import (
+    DEFAULT_COVER_LABEL_POLICY,
+    class_canonical_scaffold,
+    require_cover_label_policy,
+)
 from .decoder import CrystalScaffold, ExactCrystalDecoder, OrbitAssignment
 from .elements import atomic_number
 from .errors import (
@@ -1194,18 +1199,114 @@ def structure_to_exact_fixture_target(
     return record
 
 
+def _structure_under_conventional_map(
+    structure: RawPeriodicStructure,
+    conventional_lattice: FloatArray,
+    operation: AffineOperation,
+) -> RawPeriodicStructure:
+    """``structure`` moved by the map that is ``x -> x W + w`` in conventional coordinates.
+
+    For a cell ``L_s = P L_c`` (``P = I`` for the conventional cell ``L_c``)
+    the same Cartesian map reads ``f -> f (P W P^-1) + w P^-1``.  ``P W P^-1``
+    is integral because ``W`` preserves the translation lattice of ``G``; the
+    lattice is kept, so the metric is unchanged.
+    """
+
+    rotation = np.asarray(operation.rotation, dtype=np.float64)
+    translation = np.asarray([float(value) for value in operation.translation])
+    if np.array_equal(structure.lattice, conventional_lattice):
+        linear, shift = rotation, translation
+    else:
+        basis = np.linalg.solve(conventional_lattice.T, structure.lattice.T).T
+        inverse = np.linalg.inv(basis)
+        product_matrix = basis @ rotation @ inverse
+        linear = np.rint(product_matrix)
+        if (
+            not np.allclose(product_matrix, linear, atol=1.0e-8, rtol=0.0)
+            or abs(round(float(np.linalg.det(linear)))) != 1
+        ):
+            raise InvariantViolation("the cover label map does not preserve a cell's lattice")
+        shift = translation @ inverse
+    return RawPeriodicStructure.from_arrays(
+        structure.lattice,
+        np.mod(structure.fractional_positions @ linear + shift[None, :], 1.0),
+        structure.atomic_numbers,
+        occupancies=structure.occupancies,
+        labels=structure.labels,
+        source_id=structure.source_id,
+    )
+
+
+def apply_cover_label_policy(
+    canonicalized: CanonicalizedStructure,
+    *,
+    catalogue: CertifiedCatalogue,
+    policy: str = DEFAULT_COVER_LABEL_POLICY,
+) -> CanonicalizedStructure:
+    """Move a canonicalized record onto the class member its label policy names (C1).
+
+    ``origin-rule-v1``, the default, returns ``canonicalized`` itself.
+    ``class-canonical-v1`` replaces the scaffold by its class-canonical
+    presentation (:func:`crystalatlas.cover_labels.class_canonical_scaffold`)
+    and moves the conventional and primitive cells by the same exact map
+    ``x -> x W + w`` with their lattices, hence the metric, unchanged, so the
+    record stays one presentation.  ``W M W^T = M`` holds exactly on the
+    metric family and is checked on the record's own metric to a relative
+    1e-9.  The receipt still certifies the standardization, which is unchanged;
+    the label map is a function of the stored scaffold's source presentation.
+    """
+
+    require_cover_label_policy(policy)
+    if policy == DEFAULT_COVER_LABEL_POLICY:
+        return canonicalized
+    conventional = canonicalized.conventional_structure
+    relabeling = class_canonical_scaffold(
+        canonicalized.scaffold, catalogue.get(canonicalized.scaffold.space_group)
+    )
+    metric = conventional.metric
+    rotation = np.asarray(relabeling.operation.rotation, dtype=np.float64)
+    if not np.allclose(
+        rotation @ metric @ rotation.T,
+        metric,
+        rtol=1.0e-9,
+        atol=1.0e-9 * float(np.max(np.abs(metric))),
+    ):
+        raise InvariantViolation("the cover label map changes the record's metric")
+    if relabeling.operation == AffineOperation.identity():
+        if relabeling.scaffold == canonicalized.scaffold:
+            return canonicalized
+        moved, primitive = conventional, canonicalized.primitive_structure
+    else:
+        moved = _structure_under_conventional_map(
+            conventional, conventional.lattice, relabeling.operation
+        )
+        primitive = _structure_under_conventional_map(
+            canonicalized.primitive_structure, conventional.lattice, relabeling.operation
+        )
+    return CanonicalizedStructure(moved, primitive, relabeling.scaffold, canonicalized.receipt)
+
+
 def structure_to_catalogue_training_target(
     structure: RawPeriodicStructure,
     *,
     standardizer: NumericalStandardizationBackend,
     target_assigner: CatalogueTargetAssigner | None = None,
     domain: DomainConfig | None = None,
+    cover_label_policy: str = DEFAULT_COVER_LABEL_POLICY,
 ) -> CanonicalTrainingRecord[CanonicalCatalogueTrainingTarget]:
-    """Run FullPrim, exact orbit inversion, and the complete catalogue lift."""
+    """Run FullPrim, exact orbit inversion, the label policy and the catalogue lift.
+
+    ``cover_label_policy`` (:mod:`crystalatlas.cover_labels`) is applied to the
+    canonicalized record before the lift; the default leaves it unchanged.
+    """
 
     assigner = CatalogueTargetAssigner() if target_assigner is None else target_assigner
     canonicalizer = ComposedCanonicalizer(standardizer, assigner)
-    canonicalized = canonicalizer.canonicalize(structure)
+    canonicalized = apply_cover_label_policy(
+        canonicalizer.canonicalize(structure),
+        catalogue=assigner.catalogue,
+        policy=cover_label_policy,
+    )
     _validate_primitive_quotient(structure, canonicalized)
     target = lift_canonical_catalogue_target(
         canonicalized.scaffold,
@@ -1734,6 +1835,7 @@ def cif_to_catalogue_training_target(
     target_assigner: CatalogueTargetAssigner | None = None,
     domain: DomainConfig | None = None,
     source_id: str | None = None,
+    cover_label_policy: str = DEFAULT_COVER_LABEL_POLICY,
 ) -> CanonicalTrainingRecord[CanonicalCatalogueTrainingTarget]:
     """End-to-end strict CIF to complete-catalogue supervised target."""
 
@@ -1743,6 +1845,7 @@ def cif_to_catalogue_training_target(
         standardizer=standardizer,
         target_assigner=target_assigner,
         domain=domain,
+        cover_label_policy=cover_label_policy,
     )
 
 
@@ -1757,6 +1860,7 @@ __all__ = [
     "NumericalStandardizationBackend",
     "RawPeriodicStructure",
     "StandardizedRawStructure",
+    "apply_cover_label_policy",
     "cif_to_training_target",
     "cif_to_catalogue_training_target",
     "parse_cif_structure",

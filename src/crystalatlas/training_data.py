@@ -40,7 +40,7 @@ from .composition import Composition
 from .config import DomainConfig
 from .cover import canonical_rows
 from .dataset_builder import canonical_training_target_fingerprint
-from .dataset_splits import SplitMode
+from .dataset_splits import AnySplitMode, SourceSplitMode, SplitMode
 from .dataset_storage import DatasetStore, StoredTrainingRecord
 from .decoder import CrystalScaffold, OrbitAssignment
 from .errors import DomainError, InvariantViolation
@@ -883,15 +883,15 @@ def _validate_stored_record(
 
 def split_partition_record_ids(
     store: DatasetStore,
-    mode: SplitMode,
+    mode: AnySplitMode,
     partition: str,
 ) -> tuple[str, ...]:
     """Return the authenticated record IDs assigned to one frozen partition."""
 
     if not isinstance(store, DatasetStore):
         raise TypeError("store must be a DatasetStore")
-    if not isinstance(mode, SplitMode):
-        raise TypeError("mode must be SplitMode")
+    if not isinstance(mode, (SplitMode, SourceSplitMode)):
+        raise TypeError("mode must be SplitMode or SourceSplitMode")
     if partition not in _PARTITIONS:
         raise DomainError("partition must be 'train', 'validation', or 'test'")
     manifest = store.split_manifest_for(mode)

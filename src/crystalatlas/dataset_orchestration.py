@@ -26,6 +26,7 @@ from .dataset_builder import (
     DEFAULT_SPLIT_FRACTIONS,
     DatasetCandidate,
     DatasetCompiler,
+    DatasetRowExecutor,
     SourceRecordReference,
 )
 from .dataset_provenance import (
@@ -40,7 +41,7 @@ from .dataset_provenance import (
     ordered_record_payloads_sha256,
     ordered_record_scopes_sha256,
 )
-from .dataset_splits import SplitFractions, SplitMode
+from .dataset_splits import AnySplitMode, SplitFractions, SplitMode, parse_split_mode
 from .dataset_storage import DatasetStore, write_compiled_dataset
 from .errors import DomainError, InvariantViolation
 from .historical_mp20 import require_historical_mp20_archive
@@ -479,7 +480,7 @@ class LocalDatasetBuildReceipt:
             raise DomainError("split manifest fingerprint modes must be unique")
         for mode, digest in split_fingerprints:
             try:
-                SplitMode(mode)
+                parse_split_mode(mode)
             except ValueError as exc:
                 raise DomainError("build receipt contains an unknown split mode") from exc
             _require_digest(digest, name=f"{mode} split manifest fingerprint")
@@ -737,18 +738,20 @@ def compile_local_cif_dataset(
     expected_crystallography_receipt_fingerprint: str,
     artifact_roots: Mapping[tuple[str, str], str | Path],
     destination: str | Path,
-    split_modes: Sequence[SplitMode] = tuple(SplitMode),
+    split_modes: Sequence[AnySplitMode] = tuple(SplitMode),
     split_fractions: SplitFractions = DEFAULT_SPLIT_FRACTIONS,
     split_seed: int = 0,
     require_nonempty_splits: bool = True,
     records_per_shard: int = 1024,
     max_cif_bytes: int = _DEFAULT_MAX_CIF_BYTES,
+    row_executor: DatasetRowExecutor | None = None,
 ) -> LocalDatasetBuildReceipt:
     """Load, compile, publish, and authenticate one local direct-CIF corpus.
 
     The destination must not exist.  The returned JSON-ready receipt is
     path-independent; callers should persist its fingerprint in a trusted
-    system separate from the source and stored dataset trees.
+    system separate from the source and stored dataset trees.  ``row_executor``
+    is passed to :meth:`DatasetCompiler.compile` (opt-in parallel rows).
     """
 
     if not isinstance(compiler, DatasetCompiler):
@@ -772,6 +775,7 @@ def compile_local_cif_dataset(
         split_fractions=split_fractions,
         split_seed=split_seed,
         require_nonempty_splits=require_nonempty_splits,
+        row_executor=row_executor,
     )
     storage = write_compiled_dataset(
         dataset,

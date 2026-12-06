@@ -1,5 +1,10 @@
 # R1 — CFM target-variance reduction by gauge-aligned minibatch OT coupling
 
+> Cluster account names and paths in this log are replaced by placeholders (2026-12-06):
+> `<user>` the account, `<project>` the project folder, `<project-dir>` and `<cluster-root>`
+> its paths, `<shared-tree>` the shared read-only environment, `<home>` the home directory.
+> Host names are kept.
+
 Date: 2026-10-30, amended 2026-11-10. Host: tcm-pc38 (RTX 5060 Ti). Status: **closed,
 prediction falsified** (aligned E1 seed 0, 2026-11-10; see Results). The lever is dropped
 as a fix for the E1 z-marginal. The coupling stays in the code as an opt-in.
@@ -2582,3 +2587,2674 @@ or 0.3 needs new records, for example the full MP-20 corpus, which waits on the 
 declaration. The remaining failures are the near-start mechanism in shared-axis covers, now
 just above the threshold. Whether training with the same conditioned base removes them is
 the open question of the training-side option; M4 does not test it.
+
+## Phase A of the 2026-11-20 review: exact selector measurements on run 2 (registered 2026-11-20, before any Phase A number on the validation or test records was computed)
+
+Owner instruction 2026-11-20: "Start Phase A" of `artifacts/peer_review_2026-11-20/REVIEW.md` §6.
+Phase A changes no model and trains nothing. This part measures the run-2 cover selector exactly;
+no random number is drawn. The geometry steps of Phase A (a CSP run with a new allocation, the
+64/96/128-step check) need the GPU and are registered separately before they run.
+
+Inputs. Checkpoint `r3/v7_medium_run2/after-cover.pt` (sha256 `a78bac4e...b7c7`, the value pinned
+in `after-cover-evaluation.json`; the selector weights equal those of `after-geometry.pt`, whose
+covers the stored CSP runs drew). Store `repo3/data/research-pilots/mp20-512-v7-20261030`.
+Partitions from the run's `training-contract.json` (50 validation, 50 test records). Stored CSP
+results `r3/v7_medium_run2_csp3_after-geometry_{reduced-formula,primitive-count}_mixed-v1.json`.
+All are read from the shared home, which has moved to `<shared-tree>/
+crystalatlas-gpu-20261025/`; nothing is written there.
+
+Code (new, opt-in, used only by this measurement): `src/crystalatlas/cover_classes.py` (exact
+proper-normalizer classes of cover tables), `NeuralCoverSampler.decision_logits`,
+`cover_log_probability` and `covers_by_probability` in `src/crystalatlas/nn/cover_sampling.py`
+(teacher-forced exact log pi; exact best-first enumeration in non-increasing probability),
+`src/crystalatlas/nn/cover_search.py` (certified top-K classes, greedy allocation), scripts
+`artifacts/peer_review_2026-11-20/phase_a/{selector_phase_a,phase_a_report}.py`. Tests:
+`tests/test_cover_classes.py` (10), `tests/test_cover_exact_search.py` (6),
+`tests/test_cover_search.py` (11): exhaustive enumeration of 204 and 1145 covers sums to 1, is
+non-increasing, equals the teacher-forced and the sampler's log pi, and certified top-K classes
+equal brute force. `sample()` is unchanged. The code fingerprint is in the launch record below.
+
+Definitions (reduced-formula track unless stated). For a record with composition c and stored
+table alpha*: pi(alpha*) is the exact masked law of the selector; [alpha*] is the orbit of alpha*
+under the proper Euclidean normalizer (same nu and group; physically identical label); pi([alpha*])
+is the sum over its members. Non-stored share f = 1 - pi(alpha*) / pi([alpha*]); label penalty
+delta = ln pi([alpha*]) - ln pi(alpha*). Top-20 classes: the 20 classes of largest exact mass,
+certified when 24 exp(B) <= the 20th mass, where B bounds every table not yet enumerated and 24 is
+the largest proper-normalizer coset count over the 230 settings
+(`artifacts/peer_review_2026-10-19/verify_full_normalizer_all_groups.json`). Exact top-K recall
+R_top(K) = 1[target class rank <= K], an uncertified search counting as a miss. Exact i.i.d.
+recall R_iid(K) = 1 - (1 - pi([alpha*]))^K, the expectation for K independent draws. Temperatures:
+one per factor (nu, group, rows), each the minimizer of the validation class NLL
+-ln pi_T([alpha*]) on 401 log-spaced values in [0.1, 10] (T = 1 is a grid point); the three are
+separable because class members share nu and the group. Allocation: 20 attempts over the top-20
+classes by the greedy rule that maximizes sum_i m_i (1 - (1 - s)^{k_i}), with s = 0.443, the
+oracle-cover match rate per draw of the carrier A/B control on the test records.
+
+Stops, each read first and each a stop:
+- S1. The mean over the 50 validation records of -ln pi(alpha*) equals the runner's validation
+  cover NLL 7.525781865119934 (`after-cover-evaluation.json`) within 1e-3. Otherwise the code does
+  not reproduce the trained law.
+- S2. Every top-20 search is certified. Otherwise the uncertified records are listed, counted as
+  misses, and the verdict says so.
+- S3. On the 50 test records, the number with the target table among the 20 stored attempts
+  (`target_table_valid > 0`) lies inside the Poisson-binomial law of sum_r Bernoulli(1 - (1 -
+  pi_r(alpha*))^20): two-sided p >= 0.05, for the reduced-formula track (stored count 10) and the
+  primitive-count track (16, with the target's primitive atom count as the condition). Known bias:
+  the primitive-count sampler also rejects tables with a generic hidden translation, which raises
+  the sampled probability of an accepted target table above the masked law; a stored count above
+  the expectation is the expected direction there. If S3 fails, no other result is read.
+
+Predictions, test records, fixed now:
+- P-A1 (size of review finding C1). Over test records whose class has more than one member, the
+  mean non-stored share f decides the priority of C1 in Phase B: >= 0.20 "substantial" (C1 first),
+  < 0.05 "minor", otherwise "moderate". No direction is predicted.
+- P-A2 (review M6). At unit temperature, the per-record difference d = R_top(20) - R_iid(20) has
+  mean >= 0.05 and mean > 2 SE over the 50 records. Falsifier: either condition fails.
+- P-A3 (calibration). The per-record difference of class NLL, calibrated minus unit, has a
+  negative mean beyond 2 SE.
+
+Reported, not tested: R_top(K), R_iid(K) and the table-level i.i.d. recall for K = 1, 5, 10, 20 at
+both temperatures on both partitions; the model-implied match proxies 1 - (1 - s)^{k_target}
+(allocation) and 1 - (1 - s pi([alpha*]))^20 (i.i.d.); class-size distributions; search effort.
+
+What this cannot show. CSP accuracy: s is one pooled per-draw rate, and the proxies assume that
+only the target class can match. The test records have been used before (selector A/B P2, M1-M4),
+so they are not a clean held-out partition. The class uses the proper normalizer, as the
+proper-only matcher does.
+
+Next, contingent: if P-A2 holds, a CSP measurement of the top-K allocation against i.i.d. covers
+on the validation records is registered for the GPU and needs the owner's approval.
+
+Compute: tcm-pc10 CPU, three single-threaded workers at `nice 19` in a scratch directory of the
+host's local `/tmp`, read-only access to the shared inputs; results are copied to
+`artifacts/peer_review_2026-11-20/phase_a/`.
+
+Launch record (2026-11-20, before launch). Code fingerprint
+`ded70ec06f9a407e52b75fe082673b9efd163e3881288ca0ff213da4dbe9fc13`: sha256 of the `LC_ALL=C`
+sorted lines `relative-path NUL sha256(file) LF` over every `.py` file of `src/` and `scripts/`
+(no `__pycache__`) plus the two Phase A scripts; equal on the Mac and in
+`tcm-pc10:/tmp/<user>-ca-phaseA-20261120`. Stage 1: three shards (`--shard 0..2 --shards 3`) of
+`selector_phase_a.py --stage unit` over validation then test records. Stage 2, started by hand
+after stage 1 is read for completeness only: `phase_a_report.py fit` on the stage-1 shards, then
+three shards of `--stage calibrated`. Stage 3: `phase_a_report.py report`. No stage starts
+another.
+
+## Phase A, GPU part: cover replay by class (G1) and step-count aliasing (G2) (registered 2026-11-20, before it was run; launch needs the owner's approval)
+
+Script `artifacts/peer_review_2026-11-20/phase_a/phase_a_gpu.py`; checkpoint
+`r3/v7_medium_run2/after-geometry.pt` (sha256 `119e249a...ba756`, as pinned); mixed-v1 sampler,
+float32, tcm-pc10 GPU, one job, after a free-memory check; no queue. New opt-in
+`LearnedCrystalGenerator.sampling_ode_steps` (default `None`, the declared 64 steps, bit for bit;
+`tests/test_sampling_ode_steps.py`, 3 tests: the declared count changes nothing in either sampler,
+another count changes only the geometry).
+
+G1 (review finding C1, the class view of the stored runs; test records, both tracks of the
+stored mixed-v1 runs). The 20 cover draws of every stored attempt are replayed from their own
+CUDA generators, without geometry. Stop: in every case the replayed target-table count is at
+least the stored `target_table_valid` and the replayed distinct-table count at least the stored
+`distinct_tables`, with equality in cases whose 20 attempts were all valid; one failure stops G1
+(the replay would not be exact). Reported, no direction predicted: cases with the target class
+against cases with the target table; attempts in the class against on the table; mean distinct
+classes against distinct tables; every stored matching attempt (81 reduced-formula, 139
+primitive-count) labelled `table`, `class` (another member of the target's class) or `other`.
+
+G2 (review finding M3; validation records, 4 attempts each, request seeds of the CSP protocol with
+protocol seed 20261530). Each attempt is integrated with 64, 65 and 66 RK4 steps from the same
+cover and base draw. The time features with 2^6 and 2^7 cycles are commensurate with 64 steps
+only (`review_probes.py` P1); the truncation error is nearly equal for the three counts, so a
+smooth field gives rho = ||q64 - q65|| / ||q65 - q66|| near (65/64)^5 = 1.08 (latent norm, torus
+part by the shortest lift). Statistic: rho_med, the median over attempts that decode at all three
+counts; practical size: the 90th percentile P of the RMS Cartesian displacement per expanded atom
+between the 64- and 65-step endpoints (lattice change included). Decision: "material" if
+rho_med >= 3 and P >= 0.01 A (the M3 fix then enters Phase C before any other geometry A/B);
+"immaterial" if rho_med <= 1.5 or P < 0.002 A; otherwise "inconclusive". Reported: outcome flips
+(decode success differing between counts), medians of both displacements.
+
+Disclosure: a CPU smoke of G2 on 2 training records (8 attempts) ran before this registration to
+test the script; it printed rho_med 2.15 and a 90th-percentile coordinate-only displacement of
+0.0097 A. Training records are not registered data, but the number was seen before the thresholds
+above were written down; the thresholds are the ones the review's design implied (ratio near 1
+smooth, far above 1 aliased): 3 and 1.5 are about 2.8 and 1.4 times the smooth reference 1.08.
+
+Expected cost: G1 seconds; G2 about 50 x 3 fused solves, under 30 minutes.
+
+## Result of Phase A, selector part (read 2026-11-20)
+
+On tcm-pc10, stage 1 (unit temperature) ran 11:33-11:46 UTC, the temperature fit at 11:47 and
+stage 2 (calibrated) 11:47-12:01 UTC, three workers each, no error; every one of the 200 top-20
+searches is certified (median 395 covers examined at unit temperature, at most 1093). Outputs
+in `artifacts/peer_review_2026-11-20/phase_a/results/` (sha256: summary `f0a3a3b2...`,
+temperatures `31f7c2ed...`, unit shards `1f5dc4a0...`, `0cc68624...`, `5eb98282...`, calibrated
+shards `83e589a6...`, `dae7cd2f...`, `66cda703...`).
+
+One defect, fixed before any number was read: `phase_a_report.py` first required the test
+records in the CSP files' order, but the shards interleave records, so the report refused to
+run. It now aligns the test entries to the CSP results by record id and still requires the same
+set of 50 ids (sha256 of the fixed script `068af792...`). No rule or threshold changed.
+
+Stops (read first):
+- S1 passes: mean -ln pi(alpha*) over the 50 validation records 7.525795, runner 7.525782
+  (difference 1.3e-5). The exact code reproduces the trained law.
+- S2 passes: no uncertified search.
+- S3 passes: reduced-formula track, 10 stored cases with the target table against an expectation
+  of 12.81 (central 95 % 10 to 16, two-sided p 0.14); primitive-count track, 16 against 15.81
+  (13 to 19, p 1.0).
+
+Fitted temperatures (validation class NLL, in sample): nu 2.291 (NLL 2.116 -> 1.780), group 0.977
+(2.3807 -> 2.3800), rows 1.202 (2.206 -> 2.186).
+
+Predictions:
+- P-A1: **substantial.** Test: 34 of 50 records have more than one equivalent table; over them the
+  mean non-stored share is 0.528 (median 0.499) and the mean label penalty 0.868 nats.
+  Validation: 35 of 50, share 0.625 (median 0.636), penalty 1.175 nats. Class sizes on test:
+  1 (16 records), 2 (27), 4 (4), 8 (3).
+- P-A2: **holds.** Test, unit temperature: mean of R_top(20) - R_iid(20) = +0.132, SE 0.041
+  (ratio 3.2).
+- P-A3: **fails.** Test class NLL, calibrated minus unit: +0.032, SE 0.089. The temperatures fitted
+  on validation do not lower the test NLL; the calibration is not adopted.
+
+Reported (test, unit temperature; calibrated in brackets):
+
+| K | exact top-K class recall | i.i.d. class recall | i.i.d. table recall |
+|---|---|---|---|
+| 1 | 0.18 (0.18) | 0.081 (0.051) | 0.043 |
+| 5 | 0.36 (0.34) | 0.195 (0.167) | 0.144 |
+| 10 | 0.38 (0.38) | 0.241 (0.232) | 0.202 |
+| 20 | 0.42 (0.46) | 0.288 (0.289) | 0.256 |
+
+Validation, unit temperature: top-20 0.40 against i.i.d. 0.241; top-1 0.18 against 0.062.
+Model-implied match proxy at s = 0.443 (only the target class assumed to match): greedy
+allocation 0.312 against i.i.d. 0.231 on test, 0.273 against 0.189 on validation.
+
+### What the result shows and what it does not
+- **C1 is real in the trained selector.** For two-member classes the selector splits the class
+  mass about evenly between the stored table and its equivalent: it has not learned which member
+  the origin rule picks, and could not, since the rule reads coordinates. Over all 50 test
+  records the single-label training charges about 0.59 nats per structure (34/50 x 0.868) for a
+  choice that has no physical content. By the registered rule C1 goes first in Phase B.
+- **The selector's ranking is better than its sampling.** The most probable class is the target
+  class in 18 % of test records, while one i.i.d. draw hits it 8.1 % of the time; with 20
+  attempts, exact top-20 classes contain the target in 42 % against the 28.8 % expected from i.i.d.
+  draws (21 of 50 against 14.4). Spending attempts on distinct classes instead of repeated draws
+  is the cheapest gain found so far: no retraining.
+- **The table-level i.i.d. recall (0.256) is 0.032 below the class-level one (0.288).** That is the
+  part of the stored runs' "target table sampled" shortfall that is only a labelling artefact.
+- **Calibration does not transfer.** The nu temperature 2.29 helped validation in sample but not
+  test, where the nu factor is informative (run 2 factor gain 0.56 on test against -0.01 on
+  validation). The two 50-record partitions differ; one temperature fitted on one of them is not
+  a reliable correction.
+- **Not shown:** CSP accuracy. The proxy assumes s is the same for every record and that only the
+  target class can match; 38 of the 81 stored matches came from other tables. The CSP run of the
+  allocation (next) measures the real effect. The test records have been used before.
+
+Next, as registered (P-A2 holds): a CSP measurement of exact top-20 class allocation against
+i.i.d. covers on the validation records, GPU, registered separately and launched only with the
+owner's approval, together with the GPU part G1/G2 above.
+
+## Phase A, GPU part: launch record (2026-11-20, before launch)
+
+Owner approval 2026-11-20, in answer to "Launch the GPU part on tcm-pc10?": "Yes, launch it".
+One job, `phase_a_gpu.py --parts g1,g2` (G1 then G2), tcm-pc10 GPU (free-memory check at 17:01
+UTC: 91 MiB of 16311 MiB in use, utilisation 0 %, no compute process), from the scratch copy
+`tcm-pc10:/tmp/<user>-ca-phaseA-20261120`, with the moved shared venv and read-only inputs
+(`r3/v7_medium_run2`, label `after-geometry`; the store; the two stored mixed-v1 CSP files);
+`CUBLAS_WORKSPACE_CONFIG=:4096:8`, `PYTHONDONTWRITEBYTECODE=1`; output
+`out/phase_a_gpu.{json,log}`. No queue; nothing starts after it.
+
+Code fingerprint `bbca9d4b46f3dc062f0ca40f2e21a059862173af9a49dedae0e5ae185b8db8ba` (the rule of
+the selector launch, now over every `.py` file of `src/` and `scripts/` plus the three Phase A
+scripts, 95 files); equal on the Mac and in the scratch copy. Changes since the registration: the
+module docstring of `phase_a_gpu.py` (it misdescribed the displacement formula; the code is
+unchanged).
+
+Correction to the registration, made before launch: the stored mixed-v1 reduced-formula file has
+82 matching attempts, not 81. The 81 was the bucket-v1 run's count (`R3 CSP measurement`); the
+mixed-v1 run differs by one attempt (record `8f6174bd`, attempt 3, "Fused geometry sampler"
+section). G1 labels the 82 of the file it replays. Nothing else changes.
+
+## Phase A: CSP of the top-20 class allocation (registered 2026-11-20, before any of its numbers on the validation records was computed)
+
+Owner approval: the GPU part was approved on 2026-11-20 ("Yes, launch it"); this is the CSP
+measurement that the selector result named as next ("launched only with the owner's approval,
+together with the GPU part G1/G2"). One GPU job, started by hand after G1/G2 has finished and
+been read; no queue.
+
+Question. Does spending the 20 CSP attempts on the exact top-20 proper-normalizer classes, with
+the greedy allocation, raise the match rate over 20 i.i.d. selector draws? P-A2 does not answer
+it: given the right cover a geometry draw matches with probability about 0.44, which varies by
+record, and matches also come from other tables.
+
+Design.
+- Records: the 50 validation records (record-id order), reduced-formula track; checkpoint run 2
+  `after-geometry` (sha256 `119e249a...ba756`), `mixed-v1`, float32, tcm-pc10 GPU.
+- Stage `classes` (CPU, three workers, no random number): for each record the certified top-20
+  classes, every member with its exact log pi, and the greedy allocation of 20 attempts at
+  s = 0.443, as in the selector part.
+- Stage `csp`: replicates r = 0, 1, 2 with protocol seeds P_r = 20261530 + r; per record and
+  replicate both arms use the request seed `case_seed(P_r, record)` and 20 attempts.
+  - `iid`: the standard protocol, covers i.i.d. from the selector.
+  - `top20`: attempt j goes to class plan[j] (classes in rank order, class i repeated k_i
+    times); its member is drawn from pi(member | class) by a PCG64 generator seeded with the
+    attempt's cover-stream state (`SeedSequence(seed).spawn(20)[j].generate_state(4)[2]`); its
+    geometry comes from the attempt's own geometry stream (`sample_given_covers`).
+  The within-class law is the iid arm's, so the arms differ only in how attempts are spread over
+  classes. MAP is skipped in both arms; first attempt, consensus and per-attempt matching are as
+  in `csp_evaluation_v7`. The iid covers are replayed from their streams to label each attempt
+  by class.
+- No stored run-2 CSP result exists on the validation records. G2 (running now) uses the same
+  request seeds for 4 attempts per validation record but computes no match.
+
+Power. Under the homogeneous proxy (s = 0.443, the selector part's validation class masses and
+allocations), the expected difference in match@20 is +0.084 (0.273 against 0.189), and the rule
+below has simulated power 0.41, 0.64, 0.81 and 0.90 with 1, 2, 3 and 4 replicates. Three are run
+(about 1.8 h of GPU at the stored 19 s per case of 20 attempts).
+
+Stops, read first:
+- SC1. Every record's classes are certified and equal the selector part's (the 20 log masses
+  within 1e-9, the same allocation and target rank). The `csp` stage refuses to run otherwise.
+- SC2. Every iid case's replayed covers are consistent with its statistics (the G1 rule). If not,
+  the class labels are not reported; the match statistics stand.
+- SC3. All 300 cases are present. If the job cannot finish, only complete replicates are
+  analysed, and the verdict says so.
+
+Predictions (per record, m_arm = mean over the replicates of the indicator; d = m_top20 - m_iid;
+over the 50 records):
+- P-C1 (primary): match@20 (some attempt matches). (S) supported if mean d > 2 SE; (H) harmful if
+  mean d < -2 SE; (N) not shown otherwise. Predicted direction positive; proxy size +0.084.
+- P-C2 (secondary): match@1 (the first attempt matches; in `top20` it is on the most probable
+  class). Same rule. Proxy +0.052 (0.443 x 0.18 against 0.443 x 0.062).
+
+Reported, not tested: match per attempt, consensus match, valid fraction, distinct tables, target
+class attempted (top20: k_target > 0; iid: any attempt in it), matches inside and outside the
+target class, per arm, and the cost.
+
+Consequence. (S) on P-C1: top-class allocation becomes an opt-in CSP protocol, reported next to
+i.i.d. in later CSP measurements; a default is the owner's decision. (H) or (N): not adopted.
+
+What it cannot show. Test-partition numbers (those records were used before); the effect with a
+better selector; whether s should be record-specific (one pooled s here); MP-20 scale.
+
+Code (new, opt-in): `NeuralCoverSampler.cover_sample` (the record `sample` returns for a given
+cover; `decision_logits` now shares one teacher-forced path and also checks completion);
+`LearnedCrystalGenerator.sample_given_covers` (attempt i keeps every stream of `sample` except
+its cover; with the covers `sample` draws the traces are identical); `evaluate_case(...,
+cover_samples=..., select_map=...)` in `scripts/csp_evaluation_v7.py` (defaults unchanged);
+script `artifacts/peer_review_2026-11-20/phase_a/csp_allocation.py` (stages `classes`, `csp`,
+`report`). Tests: `tests/test_sample_given_covers.py` (5: identical traces in both samplers,
+streams kept, refusals), `tests/test_cover_exact_search.py` (+2: `cover_sample` rebuilds the
+sampler's record), `tests/test_csp_evaluation_v7.py` (+1: the options change only what they
+name), `tests/test_phase_a_csp_allocation.py` (5: plan, member law, report arithmetic, rule);
+62 tests of the touched modules pass. Fingerprint and launch in the launch record below.
+
+## Result of Phase A, GPU part G1/G2 (run 2026-11-20, read 2026-11-23)
+
+tcm-pc10 GPU, 2026-11-20 17:03-17:33 UTC (checkpoint bound after 233 s, G1 in seconds, G2 the
+rest), no error. Output `artifacts/peer_review_2026-11-20/phase_a/results/phase_a_gpu.{json,log}`
+(sha256 `dce73ffd...`, `81f2434a...`).
+
+G1 stop (read first): **passes.** In all 50 cases of both tracks the replayed target-table and
+distinct-table counts equal the stored ones where all 20 attempts were valid, and are at least
+the stored ones otherwise. The replay is exact.
+
+G1, reported (reduced-formula track; primitive-count track in brackets):
+
+| | target table | target class |
+|---|---|---|
+| cases in which it was sampled | 10 (16) | 13 (17) |
+| attempts on it | 44 (67) | 76 (122) |
+| mean distinct tables / classes per case | 16.58 (14.12) | 15.88 (13.08) |
+
+Matching attempts by label: `table` 43 (60), `class` 31 (53), `other` 8 (26); total 82 (139).
+
+G2 decision: **material** (rho_med >= 3 and P >= 0.01 A). rho_med = 3.10 (quartiles 1.79,
+3.10, 5.52) against 1.08 for a smooth field; 195 of 200 attempts decode at all three counts; 83 %
+of them have a ratio above 1.5 and 44 of 50 records a median ratio above 1.5. P = 0.141 A, the
+90th percentile of the RMS Cartesian displacement between the 64- and 65-step endpoints (median
+0.043 A), against a median of 0.015 A (90th percentile 0.035 A) between 65 and 66 steps; the
+relative lattice change has median 6.6e-3 against 2.1e-3. Two of 200 attempts change decode
+outcome, both between 65 and 66 steps.
+
+### What the result shows and what it does not
+- **Most "other-table" matches were the same physical cover.** Of the 39 matching attempts on a
+  table other than the stored one (reduced-formula), 31 are on another member of the target's
+  normalizer class and 8 on another class (primitive-count: 53 of 79). The field turns
+  non-stored members into matching structures as well. "Target table sampled" understated the
+  selector's useful mass by 3 cases (10 to 13). On average 0.7 of the 20 attempts per case
+  repeat a physical cover already drawn under another label (16.58 tables, 15.88 classes).
+- **M3 is material by the registered rule.** The 64-step endpoints differ from their 65-step
+  neighbours about three times more than the 65-step ones differ from the 66-step ones. A
+  smooth field would make the two differences nearly equal; at 64 steps the 64- and 128-cycle
+  time features are constant or alternating on the stage grid. As registered, the M3 fix
+  (band-limited time features, being implemented as an opt-in option) enters Phase C before any
+  other geometry A/B.
+- **Not shown:** that the 64-step error costs matches. The displacements (median 0.04 A) are
+  far below the matcher's site tolerance (about 1 A), and the two outcome flips are not at 64
+  steps. Learned slopes beyond the RK4 stability limit at h = 1/64 (review m2) make the
+  step-count dependence non-asymptotic, but stiffness does not single out 64; a commensurate
+  triple (128/129/130) against a non-commensurate control (100/101/102) would separate the two
+  if that matters. The effect on CSP accuracy needs a field trained with the fix.
+
+## Phase A, CSP of the top-20 class allocation: launch record (2026-11-23, before launch)
+
+Host: tcm-pc38 GPU. pc10's GPU was held by another user's job (12.5 GB, 100 %), and the owner
+said on 2026-11-23 "pc38 is free, so use that". Free-memory check at 06:31 UTC: 59 MiB of
+16311 MiB, utilisation 0 %, no compute process. One job, no queue; `touch out/STOP` stops it
+between cases and `--resume` continues the journal. Scratch copy
+`tcm-pc38:/tmp/<user>-ca-cspalloc-20261120` with the moved shared venv and read-only inputs.
+
+Code fingerprint `1dd5f58bc33e4cb17caa03317bdab2feab0146fb318343cc47db6ab0f6b0f72d` (the rule
+of the earlier Phase A launches, now with `csp_allocation.py`, 96 files), equal on the Mac,
+pc10 and pc38. Changes since the registration: the classes stage takes records in sorted order
+(as the csp stage), so a bounded smoke run covers the same records in both stages.
+
+Disclosure: a CPU smoke on one training record (both stages and the report) ran on pc10
+2026-11-20 17:30-17:41 UTC; it tested the script only (outputs in
+`artifacts/peer_review_2026-11-20/phase_a/results/smoke_csp_allocation/`).
+
+Stage `classes` ran on pc10 CPU 2026-11-23 06:24-06:31 UTC (three workers; the selector part ran
+on the same host). **Stop SC1 passes:** all 50 validation records certified, the 20 class log
+masses equal the selector part's exactly (largest difference 0.0, so the `after-geometry`
+selector weights equal `after-cover`'s), and the allocations and target ranks are the same.
+The target class is in the top 20 for 20 records and receives attempts in 18. Outputs
+`classes_shard{0,1,2}.json` (sha256 `b6a04b29...`, `d2034ad7...`, `618646f0...`) in
+`artifacts/peer_review_2026-11-20/phase_a/results/`.
+
+## Result of Phase A: CSP of the top-20 class allocation (run 2026-11-23, read 2026-11-24)
+
+tcm-pc38 GPU, 2026-11-23 06:32-08:26 UTC (6866 s), 300 cases, no error. Outputs in
+`artifacts/peer_review_2026-11-20/phase_a/results/`: `csp_allocation.json` (sha256
+`2b3db1cd...`), `.jsonl` (`f5ed84d2...`), `.log` (`bd20e241...`), `csp_allocation_report.json`
+(`38668411...`, the `report` stage). My background waiter stopped early on a transient ssh
+failure at case 205; the job itself ran to the end ("wrote out/csp_allocation.json").
+
+Stops: SC1 passed (launch record). SC2 passes: no inconsistent replay in the 150 iid cases. SC3
+passes: all 300 cases present.
+
+Predictions (50 validation records, 3 replicates):
+- P-C1: **supported (S).** match@20, top20 0.293 against iid 0.200; mean d = +0.093, SE 0.034
+  (ratio 2.71); the proxy predicted +0.084. Per replicate 15, 14, 15 against 10, 11, 9 of 50.
+  10 records gain, 2 lose, 38 tie (one-sided sign test p = 0.019); 18 against 14 records match
+  in at least one replicate.
+- P-C2: **supported (S).** match@1, 0.14 against 0.04; d = +0.10, SE 0.040 (ratio 2.53); proxy
+  +0.052. Per replicate 8, 6, 7 against 2, 3, 1.
+
+Reported (top20 against iid): match per attempt 0.0583 against 0.0567 (d +0.002, SE 0.006);
+consensus 0.133 against 0.127 (+0.007, SE 0.012); target class attempted 0.36 against 0.253
+(+0.107, SE 0.045); valid fraction 0.996 against 0.993; distinct tables 12.8 against 16.8;
+matching attempts per record inside the target class 0.98 against 0.97, outside it 0.19 against
+0.16; sampling 16.1 against 15.9 s per case.
+
+### What the result shows and what it does not
+- **The selector's exact ranking turns into CSP accuracy without retraining.** match@20 rises
+  from 0.20 to 0.29 (+47 % relative) and match@1 from 0.04 to 0.14 at the same cost per case.
+  The selector-level proxy predicted the match@20 gain to within 0.01.
+- **Mechanism.** The number of matching attempts is unchanged (0.058 per attempt in both arms).
+  The allocation spreads them over more records: the target class is attempted in 36 % of
+  record-replicates against 25 %, where i.i.d. draws repeat the same classes.
+- **Selection.** Consensus gains nothing from the allocation (0.133 against 0.127). For a
+  single answer, the allocation's first attempt (the most probable class, 0.14) is as good as
+  consensus in either arm, while an i.i.d. first attempt gives 0.04.
+- **Not shown:** test-partition numbers; MP-20 scale; record-specific success rates s; the
+  gain with a better selector (C1, C2). The validation records were used before (checkpoint
+  selection, M4, the Phase A selector part), although the allocation fits nothing on them (s
+  comes from the test records' oracle track).
+- **Consequence (registered):** top-class allocation becomes an opt-in CSP protocol, reported
+  next to i.i.d. in later CSP measurements. Making it the default is the owner's decision.
+
+## Owner decision: top-class allocation is the default CSP protocol (2026-11-24)
+
+Owner, after the registered result above (P-C1 and P-C2 supported): "make the top-20 allocation
+the default".
+
+What changed:
+- New module `src/crystalatlas/csp_protocol.py`: protocols `top-classes-v1` (default) and
+  `iid-v1`; `TopClassAllocation(success=0.443, class_size_bound=24, max_covers=20000)`;
+  `allocate_top_class_covers` and `sample_csp_attempts`. The rule is exactly the registered
+  `top20` arm: for the same request the library chooses the same covers, ranks and members as
+  `csp_allocation.py` (tested).
+- Harness `scripts/csp_evaluation_v7.py`, schema v4: `evaluate_case` and `evaluate_csp` take
+  `cover_protocol` (default `top-classes-v1`) and `allocation`; each case records its protocol
+  and allocation (attempts per class, class log masses, each attempt's class rank and member,
+  the certificate, covers examined); `protocol()` records the protocol and its constants; a
+  resumed case must carry the same protocol; the summary counts uncertified allocations and the
+  class-search time.
+- Runners: `evaluate_csp_research_v7.py --cover-protocol/--allocation-success` and
+  `train_research_v7.py --csp-cover-protocol/--csp-allocation-success`, both defaulting to
+  `top-classes-v1`.
+- Primitive-count track: the class search admits only tables of the conditioned sampler's
+  support (`top_cover_classes(accept=...)`, generic hidden translation index one), and
+  `sample_given_covers` serves a primitive-count request when every given cover satisfies
+  nu |c| = I_G N_prim with index one, and refuses it otherwise.
+- Unchanged: `LearnedCrystalGenerator.sample` still draws i.i.d. from the model's law, which the
+  likelihood, MAP selection and de novo generation need. `diagnose_field_replay_v7.py` and the
+  iid arm of `csp_allocation.py` now name `iid-v1`, so the registered M-series and Phase A
+  measurements keep their protocol.
+
+Limits: the evidence is the reduced-formula track (validation, run 2). The primitive-count
+track, the standard MP-20 protocol, uses the same rule on its conditioned support but has not
+been measured. s = 0.443 is run 2's oracle-cover rate; a new geometry field should declare its
+own. Schema v3 results (i.i.d.) and v4 results (top classes) are not comparable without saying
+so.
+
+Tests: `tests/test_csp_protocol.py` (7, new), `tests/test_cover_search.py` (+1, `accept`
+against brute force), `tests/test_sample_given_covers.py` (+2, conditioned covers reproduce the
+conditioned sample exactly), `tests/test_csp_evaluation_v7.py` (+1 default protocol; the i.i.d.
+tests name `iid-v1`); 114 tests across the touched modules pass, ruff clean.
+
+## Phase A: CSP of the default protocol on the primitive-count track (registered 2026-11-26, before any of its numbers was computed)
+
+Owner instruction 2026-11-26: "run the primitive-count track CSP on pc38". The default protocol
+`top-classes-v1` was measured on the reduced-formula track only (P-C1, P-C2 supported). The
+primitive-count track, where each request carries the target's primitive atom count, is the
+standard MP-20 protocol.
+
+Design: as the reduced-formula measurement, except:
+- Track `primitive-count`: each request carries N = the primitive atom count of the decoded
+  target (as in the harness). The iid arm is `evaluate_case(cover_protocol="iid-v1")`: the
+  conditioned sampler, with masks and the generic-hidden-translation rejection. The top20 arm
+  is the library's default exactly: `allocate_top_class_covers`, run on the job's GPU with the
+  same acceptance rule, evaluated as given covers. Each attempt is labelled by class; the iid
+  covers are replayed from their streams.
+- 50 validation records, 3 replicates (P_r = 20261530 + r), 20 attempts, MAP skipped; run 2
+  `after-geometry`, `mixed-v1`, tcm-pc38 GPU, one job, no queue, STOP file.
+- Script `artifacts/peer_review_2026-11-20/phase_a/csp_protocol_track.py` (stages `csp` and
+  `report`; the report is `csp_allocation.report`, the same statistics and rule as P-C1).
+
+Stops, read first:
+- SD0. Request errors (no admissible cover) occur in the same records in both arms, because the
+  two arms share one support. A difference means the supports differ: no verdict.
+- SD1. The number of uncertified top-20 searches is reported. They count as run, since the
+  default protocol uses an uncertified allocation as found; more than 5 of 150 is stated in the
+  verdict.
+- SD2. Every iid case's replayed covers are consistent with its statistics (the G1 rule). If not,
+  the class labels are not reported; the match statistics stand.
+- SD3. All 300 cases present; otherwise complete replicates only, and the verdict says so.
+
+Predictions (per record, m_arm = mean over replicates of the indicator; d = m_top20 - m_iid; 50
+records):
+- P-D1 (primary): match@20. (S) mean d > 2 SE; (H) mean d < -2 SE; (N) otherwise. Predicted
+  direction positive. No proxy size: the selector part did not compute conditioned class
+  masses. The reduced-formula gain was +0.093 with SE 0.034.
+- P-D2 (secondary): match@1, same rule.
+
+Reported, not tested: as for P-C1, plus request errors per arm and uncertified allocations.
+
+Consequence. (S): the default is supported on both tracks. (N) or (H): the default stays for the
+reduced-formula track, and the owner decides the primitive-count track.
+
+What it cannot show: as for P-C1 (test records, MP-20 scale, record-specific s, a better
+selector).
+
+## CSP of the default protocol on the primitive-count track: launch record (2026-11-26, before launch)
+
+tcm-pc38 GPU (owner, 2026-11-26: "run the primitive-count track CSP on pc38"); free-memory
+check just before launch: 59 MiB, 0 % 0 (memory used, utilisation, compute processes). One job, no
+queue; `touch out/STOP` stops it between cases, `--resume` continues the journal. Scratch
+copy `tcm-pc38:/tmp/<user>-ca-csptrack-20261126` with the moved shared venv and read-only
+inputs.
+
+Code fingerprint `67a7bb5a5745e73e3c3eaec1e37aa5502152c4b853f1011623dcf0f7bc0476c2` (the
+earlier Phase A rule, now also with `csp_protocol_track.py`, 99 files), equal on the Mac and
+pc38. Against the reduced-formula run (`1dd5f58b...`), the code adds the default-protocol
+module and harness options (owner decision 2026-11-24), and the opt-in C2 (group-first) and M2
+(Rao-Blackwell) agent changes, whose defaults are bit-identical. The combined tests passed
+before the copy (171 in 15 files).
+
+Disclosure: a smoke run on one training record (both arms, report) ran on pc38 on 2026-11-26,
+09:45-09:50 UTC. It tested the script only.
+
+## Phase B: selector factorial of class-canonical labels and group-first factorization (registered 2026-11-26, before any Phase B number was computed)
+
+Owner, 2026-11-26: "Yes, register it" (the Phase B selector factorial, after the pc38
+primitive-count job). Review §6 step 4: a 2x2 factorial of C1 (labels) and C2 (order), 3 seeds,
+scored by the exact class NLL so that every arm predicts the same event.
+
+Arms (labels, order): A00 origin rule, nu-first (control); A01 origin rule, group-first
+(`--options group-first`); A10 class-canonical store, nu-first; A11 class-canonical store,
+group-first. Both options are opt-in code merged on 2026-11-24/26
+(`artifacts/peer_review_2026-11-20/phase_bc/INTEGRATION.md`).
+
+Class-canonical store. It is compiled by `scripts/compile_mp20_research_v7.py` from the same
+reviewed source manifest (`artifacts/research_pilot_2026-10-12/reviewed-source-manifest.json`,
+sha256 `5a3b6d0f...`), bundle and certification receipt (sha256 `12bb3879...`) as the v7
+store, with `--cover-label-policy class-canonical-v1`, on tcm-pc10 CPU. A default-policy
+recompile runs alongside as a control. Both write to pc10's `/tmp`; the shared tree is only
+read. A relabelled record gets another id (the structure key hashes the labelled scaffold);
+scoring does not depend on it (below).
+
+Training: the protocol of the periodic and selector A/Bs, unchanged. `research-medium`, domain
+v7, composition split, mixed batches of 16, `--epochs 1,60,1`, `--eval-every 1`,
+`--validation-draws 1`, `--select-best` (each run selects by its own validation table NLL, as
+the runner does), `--ema-decay 0.999`, learning rates 2e-4, `--skip-csp`, seeds 20261030,
+20261031 and 20261032. The code is the current main tree (fingerprint in the launch record).
+One queue on tcm-pc38 GPU, with a STOP file checked before every step, in replicate-major order
+(all four arms at seed 20261030, then 20261031, then 20261032); the gate run comes first.
+
+Scoring: `artifacts/peer_review_2026-11-20/phase_b/class_nll.py` on each run's `after-cover`
+checkpoint, over the validation and test records of the default v7 store. A class-canonical
+label lies in the same class, so the class NLL -log pi([alpha*] | c) of a record is the same
+event in every arm, and all arms are paired by record. Per record: the class NLL, the shared head
+factor (nu and group, or group and multiplier) and the row term of the class.
+
+Stops, read first:
+- SB0 (gate). A00 at seed 20261030 reproduces the stored periodic-A/B control
+  (`r3/ab_periodic/control_s20261030`, itself bit-identical to run 2 at epochs 5, 10 and 15) in all
+  120 validation evaluations, bit for bit. The queue stops otherwise, and no other run starts.
+  Seeds 20261031 and 20261032 are compared with their stored controls and reported.
+- SB1. The default recompile reproduces the v7 store's build and storage fingerprints
+  (`44ac7f07...`, `4bebe6df...`). The class-canonical store accepts the same 504 of 512 inputs
+  with the same 8 rejections and has the same compositions in each partition (404/50/50).
+  Otherwise no training starts.
+- SB2. For A00 and A01, which train on the default store, the scorer's mean validation table
+  NLL equals the run's own validation cover NLL within 1e-3.
+- SB3. All 12 runs and scores are present; otherwise complete seeds only, and the verdict says so.
+
+Predictions (test, 50 records; per record the class NLL averaged over the three seeds; main
+effects over the other factor's two levels; SE over records):
+- P-B1 (C1): e1 = (m00 + m01 - m10 - m11)/2, positive when canonical labels lower the class NLL.
+  (S) mean >= 0.05 nats and > 2 SE; (W) > 2 SE but below 0.05; (N) within 2 SE; (H) < -2 SE.
+- P-B2 (C2): e2 = (m00 + m10 - m01 - m11)/2, positive when group-first lowers it. (S) mean >=
+  0.10 nats and > 2 SE; (W), (N), (H) as for P-B1.
+
+Reported, not tested: the interaction; the validation effects; the head and row parts of each
+effect; the share of records whose label the class-canonical compile moves; the selected epochs
+and validation table NLLs.
+
+Consequence: a lever with (S) enters the run-3 selector configuration, and making it a default is
+the owner's decision. (W), (N) or (H): not adopted.
+
+What it cannot show: CSP accuracy; the geometry field under canonical labels (that needs a full
+run); the masked-law versus Bayes-conditional choice of group-first under a primitive-count
+condition (C2's open point).
+
+Cost: about 30 min of pc10 CPU for the two compiles (alongside the pc38 primitive-count job), then
+12 selector runs of 16 to 35 min each on pc38 GPU plus about 2 min of scoring each: 4 to 6 h.
+
+Tests: `tests/test_phase_b_scripts.py` (4: the score equals the brute-force class mass in both
+orders; gate; contrasts; rule).
+
+## Phase B: stop SB1 (stores, read 2026-11-26, before any training)
+
+Both compiles ran on tcm-pc10 CPU, 2026-11-26 10:39-10:56 UTC, from the scratch copy
+`/tmp/<user>-ca-phaseB-20261126` (code fingerprint
+`8f9a2a22323994c2347bd31d9937d73d8d7b42ab25dd9484d58bd9b9e0ea5a5f`, 99 files: `src/`,
+`scripts/` and the Phase B scripts; equal on the Mac, pc10 and pc38). Inputs as registered.
+
+**SB1 passes.**
+- The default-policy recompile reproduces the v7 store: build fingerprint `44ac7f07...` and
+  storage fingerprint `4bebe6df...`, equal to the training pins, target builder
+  `f1f9d1ee...`. Today's compile code changes nothing by default.
+- The class-canonical store (builder `e959acf7...`, build `acc68093...`, storage
+  `fb5f1552...`) accepts the same 504 of 512 inputs with the same 8 rejections (same stages and
+  exceptions) and the same compositions in every partition (404/50/50).
+- The relabelling moves 132 of 404 training labels, 14 of 50 validation and 15 of 50 test (their
+  ids change, since the id hashes the labelled scaffold). Reported, not tested.
+
+Receipts `classcanon-compilation.json`, `default-recompile-compilation.json` and the pins in
+`artifacts/peer_review_2026-11-20/phase_b/results/`. Queue script
+`artifacts/peer_review_2026-11-20/phase_b/queue.sh` (sha256 `d51d3b371218f991f3b990b60651e059cf86d8e1d1bb4dd32e8a5f775984048e`), staged on pc38; it is
+launched by hand when the primitive-count CSP job has ended.
+
+## Phase B: launch record (2026-11-26, before launch)
+
+Owner, 2026-11-26: "start Phase B on pc38 when that finishes". The primitive-count CSP job ended
+at 12:19 UTC (its output written). Free-memory check on tcm-pc38 at 12:21 UTC: 59 MiB of 16311 MiB,
+0 %, no compute process. The queue `artifacts/peer_review_2026-11-20/phase_b/queue.sh` is started
+by hand from `tcm-pc38:/tmp/<user>-ca-phaseB-20261126` (code fingerprint `8f9a2a22...`, canonical
+store and pins staged after SB1). One queue: the gate run (A00, seed 20261030) first, then
+replicate-major order; `touch out/STOP` stops it before its next step; a failure stops it.
+
+## Result: CSP of the default protocol on the primitive-count track (run 2026-11-26, read 2026-11-26)
+
+tcm-pc38 GPU, 2026-11-26 09:52-12:19 UTC (8835 s), 300 cases, no error. Outputs in
+`artifacts/peer_review_2026-11-20/phase_a/results/`: `csp_primitive_track.json` (sha256
+`b0e7ee99...`), `.jsonl` (`93433ff1...`), `.log` (`02af35fe...`), `csp_primitive_report.json`.
+
+Stops: **SD0 passes** (no request error in either arm: the supports agree); **SD1 passes** (all
+150 top-20 searches certified); **SD2 passes** (no inconsistent replay in the 150 iid cases);
+**SD3 passes** (all 300 cases).
+
+Predictions (50 validation records, 3 replicates):
+- P-D1 (match@20): **not shown (N).** top20 0.327 against iid 0.313; mean d = +0.013, SE 0.016
+  (ratio 0.81). Per replicate 15, 17, 17 against 15, 17, 15 of 50; 4 records gain, 2 lose, 44 tie.
+- P-D2 (match@1): **supported (S).** 0.173 against 0.107; d = +0.067, SE 0.027 (ratio 2.47). Per
+  replicate 9, 8, 9 against 4, 6, 6; 8 records gain, 1 loses (sign test p = 0.020).
+
+Reported (top20 against iid): consensus 0.180 against 0.180; match per attempt 0.102 against
+0.111 (d -0.009, SE 0.010); target class attempted 0.38 against 0.32 (+0.06, SE 0.04); distinct
+tables 12.7 against 15.0; matching attempts per record inside the target class 1.10 against 1.77
+(-0.67, SE 0.28), outside it 0.95 against 0.45 (+0.49, SE 0.17). The allocation puts on average
+4.7 attempts on its top class and uses 10.7 classes per case. Sampling 13.6 s per case.
+
+### What the result shows and what it does not
+- **The condition already concentrates the i.i.d. law.** Under the primitive-count condition the
+  i.i.d. baseline reaches match@20 0.313, against 0.200 on the reduced-formula track. Fewer
+  admissible classes remain, and twenty i.i.d. draws already cover most of the useful ones.
+  The allocation adds no detectable match@20 here (+0.013 ± 0.016), and it does not lose any.
+- **The best single answer improves.** The allocation's first attempt, on the most probable
+  class, matches 17 % of the time against 11 % for an i.i.d. first draw (+6.7 points, 2.5 SE). As
+  on the other track, it equals consensus.
+- **The allocation spreads more than i.i.d. here.** With s = 0.443 the greedy rule caps the top
+  class at about 4.7 attempts, while i.i.d. draws give it more when it dominates. The allocation
+  finds fewer matches inside the target class and more outside it; the net match@20 is
+  unchanged. A track-specific s (measured on this track's oracle-cover attempts) might move
+  this; it is not measured.
+- **Consequence (registered):** P-D1 is (N), so the owner decides whether `top-classes-v1` stays
+  the default on the primitive-count track. On this evidence it is not worse at match@20 and
+  better at match@1.
+
+## Owner decision: the top-class allocation stays the default on the primitive-count track (2026-11-26)
+
+Owner, after the primitive-count result (P-D1 not shown, P-D2 supported): "Keep it".
+`top-classes-v1` remains the default CSP protocol on both tracks; no code changes. Basis: on the
+primitive-count track it is not worse at match@20 (+0.013, SE 0.016) and better at match@1
+(+0.067, SE 0.027); on the reduced-formula track it is better at both. `iid-v1` stays available
+(`--cover-protocol` / `--csp-cover-protocol`).
+
+## Phase B: stop SB0 (gate, read 2026-11-26)
+
+**SB0 passes.** A00 at seed 20261030 trained on tcm-pc38 from 12:21 to 12:50 UTC (scored by 12:55)
+and reproduces the stored periodic-A/B control `r3/ab_periodic/control_s20261030` in all 120
+validation evaluations, bit for bit. Today's merged code, with all five agent options at their
+defaults, the default CSP protocol and the Phase A code, therefore trains the cover selector
+exactly as the frozen snapshot of 2026-11-10 did, on the same host. The queue continued with the
+other 11 runs (about 33 min each with scoring; expected end about 19:00 UTC).
+
+## Owner decision: the full MP-20 corpus is approved for training (2026-11-26)
+
+Owner, 2026-11-26: "Yes, approve the full MP-20 corpus", in answer to "Approve the full MP-20
+corpus for training, so we can run the standard benchmark?". This lifts the 512-row pilot limit
+of the research training use (approved 2026-10-12/17) to the full MP-20 corpus (45,229 rows of
+the CDVAE MP-20 selection of Materials Project). The purpose is the standard benchmark: the
+historical random split, all 9,046 test structures, match@1, match@20 and RMSE with the
+benchmark's matcher settings, next to the composition-disjoint split. Downloading any file still
+needs the owner's explicit approval, naming the file, the source and the size.
+
+## Phase D: the standard MP-20 benchmark, plan (2026-11-26; nothing is measured yet)
+
+Data: the CDVAE MP-20 CSVs already acquired on 2026-09-13 (`data/benchmarks/mp20-cdvae-f857f598`,
+commit f857f598, sha256-pinned): 27,136 train, 9,047 validation and 9,046 test rows (45,229 in
+all). No download is needed. The pilot's 512 rows were drawn from `train.csv` only, so every
+pilot number (including its "test" partition) comes from MP-20's training split.
+
+Engineering (three agents in worktrees `.claude/worktrees/d{1,2,3}-*`, from snapshot
+`aaf98ec`):
+- d1: a full-corpus source bundle and reviewed manifest, an upstream split mode (the CDVAE
+  assignment, with a declared rule for cross-partition duplicates), and a full-corpus compile
+  entry point.
+- d2: an opt-in parallel, deterministic and resumable compile. A single core would need about
+  25 h for 45k rows.
+- d3: an opt-in attempt export from the harness; pymatgen StructureMatcher scoring (stol 0.5,
+  ltol 0.3, angle_tol 10; match rate and RMSE at 1 and k attempts, as CDVAE and DiffCSP define
+  them) beside the certified matcher, including mirror images; DNG metrics that need no new
+  package. Compositional validity (smact) and coverage (matminer) would need installs, which
+  the owner decides.
+
+Then:
+- compile the full corpus on tcm-pc10 CPU;
+- train at scale (research-medium first; schedule and validation cost to be set, review m3);
+- register the benchmark run: both tracks, the default top-class protocol, i.i.d. reported
+  beside it, on the upstream split and on the composition-disjoint split;
+- evaluate all 9,046 test compositions. About 25 s per composition now, so about 63 GPU-hours
+  on one RTX 5060 Ti before any batching across compositions.
+
+Housekeeping, 2026-11-26: the Mac's disk is 98 % full and iCloud evicted three Phase A result
+files. All three were restored and verified against their recorded sha256 (two from pc10's
+copies; `csp_allocation.json` rebuilt from its intact journal, byte-identical). pc38's `/tmp`
+was wiped by its reboot, so results must be copied off the hosts promptly.
+
+## Result of Phase B: selector factorial (run 2026-11-26, read 2026-11-27)
+
+tcm-pc38 GPU, 2026-11-26 12:21-18:52 UTC: 12 runs, each about 28 min of training plus 4 min of
+scoring, no error. Outputs in `artifacts/peer_review_2026-11-20/phase_b/results/runs/` (class-NLL
+scores, selection histories, evaluations, contracts, queue log; report `phase_b_report.json`
+sha256 `2e371725...`). Checkpoints stay on pc38's `/tmp` only.
+
+Stops:
+- SB0 passes for every seed. All three controls (A00 at 20261030, 31 and 32) reproduce their
+  stored periodic-A/B controls in all 120 validation evaluations, bit for bit.
+- SB1 passed (before training).
+- SB2 passes. For all six default-store runs, the scorer's mean validation table NLL equals the
+  run's own within 1e-5 (largest difference 9e-6).
+- SB3 passes: all 12 runs and scores are present.
+
+Predictions (test, 50 records, class NLL averaged over seeds; SE over records):
+- P-B1 (C1, class-canonical labels): **not shown (N).** e1 = -0.020, SE 0.032 (ratio -0.63);
+  per seed -0.026, -0.067, +0.033. Head part +0.017 (SE 0.010), row part -0.037 (SE 0.032).
+  Validation: -0.019 (SE 0.034).
+- P-B2 (C2, group-first order): **not shown (N)**, by the registered rule: e2 = +0.305, SE 0.159,
+  ratio 1.92 against the required 2. It is above the size of 0.10, and positive at every seed
+  (+0.275, +0.292, +0.350). Head part +0.256 (SE 0.153), row part +0.050 (SE 0.059). Validation:
+  +0.206 (SE 0.173). Each run's own selected validation table NLL (default store) is lower with
+  group-first at every seed: 6.988 against 7.409, 7.123 against 7.252, 7.180 against 7.323.
+- Interaction: +0.001 (SE 0.026) on test.
+
+Arm means (test class NLL): A00 6.961, A01 6.655, A10 6.980, A11 6.675.
+
+### What the result shows and what it does not
+- **Canonical labels do not change the class-level prediction.** Trained on origin-rule labels,
+  the selector already predicts the class mass as well as when trained on canonical labels
+  (difference -0.02 +/- 0.03). The 0.6-0.9 nats of "label penalty" of Phase A is in the table
+  NLL, not in the class NLL. Sampling is where class-level thinking paid, and the default CSP
+  protocol already allocates by class. C1 is not adopted for run 3 (it stays opt-in).
+- **Group-first is the strongest selector lever measured so far, but it does not pass the
+  registered bar.** The gain is about 0.3 nats, consistent across seeds, mostly in the head
+  factor (the group and multiplier), as the C2 analysis predicted. Its uncertainty comes from
+  heterogeneity between records, not from seeds. With 50 test records the 2-SE bar is 0.32
+  nats, and the observed 0.305 falls just short. By the rule it is not adopted for run 3. The
+  full-MP-20 benchmark (9,046 test records, a standard error about 13 times smaller) is the
+  place to settle it, as a registered arm.
+- **Not shown:** CSP accuracy under either lever; the geometry field under canonical labels;
+  the masked-law against Bayes-conditional choice of group-first.
+
+## Phase D: full MP-20 source bundle and reviewed manifest (built 2026-11-27)
+
+tcm-pc10 CPU, 2026-11-27 06:28-06:40 UTC, `~/crystalatlas-mp20full-20261127/` (a new folder in
+the shared home; the moved project tree is only read). Code fingerprint `76c025d8...` (101
+files), equal on the Mac and pc10, after the broad test run (242 passed, 0 failed). Source: the
+five pinned CDVAE files copied from the Mac with identical sha256 (README `b3ba7e47...`,
+acquisition `3efeb934...`, train `133bab58...`, val `7b5f4085...`, test `dd605c75...`).
+
+- Bundle `mp20-full-historical-unresolved-v1`: 45,229 records, 45,241 artifacts; external pin
+  sha256 `e096c798ea053a5373bd881451894f8c001a91fe8ebb06fe131180ae5acdb105`; unresolved source
+  manifest fingerprint `6ef39fc2...` (sha256 `ccf4f572...`); as built, `training_authorized`
+  false.
+- Reviewed manifest (`declare_reviewed_source.py`, the pilot's procedure): sha256
+  `4c5809cbabdbaf060c7c6b356e903c09ed7739a688ce348c98fb36cc492e3df3`, fingerprint
+  `d2b4e876f8cd7f743e314db1c33b37218716daa444ea3117c2df09c5907c305d`; training use allowed
+  (owner decision 2026-11-26), other uses unresolved; review record
+  `artifacts/research_full_2026-11-26/RESEARCH_USE_REVIEW.md` (sha256 `c470e69f...`).
+
+Copies of the pin, the logs, the decision receipt and the reviewed manifest are in
+`artifacts/research_full_2026-11-26/build/`. Next: the compile with the parallel option once it is
+merged; one process would need about 21-24 h.
+
+## Phase D: the parallel compile at 12 workers reproduces the v7 store (2026-11-27)
+
+Code fingerprint `69d2f0bd...` (102 files: d1, d2 and d3 merged, combined tests 251 passed, 0
+failed). On tcm-pc10, `compile_mp20_research_v7.py --workers 12 --work-directory /tmp/...` ran over
+the 512-row pilot: 504 accepted and 8 rejected, as before. The store's build fingerprint
+`44ac7f07...` and storage fingerprint `4bebe6df...` **equal the v7 pins** used by every pilot
+training run. The parallel compile is deterministic at 12 workers on Linux.
+
+Time: 377 s in total, against 961 s serially on the same host the day before. The row stage took
+255 s of wall time for 1730 s of row computation, about 3.4 s per row against about 1.6 s serially.
+pc10 has 6 physical cores with 2 threads each, and one row took 141 s. The 512-row work directory
+is 8.3 MB. For the full 45,229 rows this extrapolates to about 5-7 h and about 0.7 GB of work files
+on pc10's local disk.
+
+## Phase D: first full compile lost to a pc10 reboot; restarted on pc38 (2026-11-28)
+
+The first full compile (pc10, 12 workers, started 2026-11-27 07:00 UTC) stopped at 24,192 of 45,229
+rows (1,512 of 2,827 chunks, 6,756 s into the row stage). pc10 rebooted at about 09:00 UTC
+(uptime 17 h 55 min at 02:57 UTC on 2026-11-28). The log has no Python traceback, and memory was
+not the cause (51 GB free after the reboot). The reboot wiped `/tmp` and with it the resumable
+work directory, so no chunk survives and no receipt or store was written.
+
+Restart, 2026-11-28: pc10 is saturated by other users' long jobs (load 20 on 12 threads), and pc38
+is idle (4 physical cores at 3.5 GHz, 41 GB available). The compile is rerun on pc38 with
+`--workers 4`. Its work directory is `~/crystalatlas-mp20full-20261127/work` on the shared home,
+where `flock` was tested and works, so a reboot can no longer lose finished chunks; rerunning the
+same command resumes. Same code (fingerprint `69d2f0bd...`, on the shared home), inputs,
+destination and receipt paths as the first attempt.
+
+## Phase C: E1 screens of C4, M3 and M2, and the run-2 phase flip (registered 2026-11-28, before any of their numbers was computed)
+
+Owner approval 2026-11-28: "yes, start 1, 2 and 3 on pc10", in answer to the proposal to use
+pc10's idle GPU for (1) the C4 arms on the F10 toy E1 with the M3 band-limited arm, (2) the M2
+oracle-distillation arm on E1 and (3) the M3 phase-flip check on run 2. The control arm below
+was added at registration; it reruns the A-F10L subject so that the arms can be compared with
+the stored references.
+
+New code since the merge record (`phase_bc/INTEGRATION.md`), nothing committed:
+- `TinyFlowOracle.velocity_at_times`: the exact marginal velocity with one time per state (the
+  oracle's own `velocity` takes one time per call). The lattice part is the same elementwise
+  arithmetic; the torus series is summed directly over its modes in the given basis (the phase
+  `n . a` is invariant under the LLL frame change).
+- `train_on_toy(target=..., oracle=..., log_every=...)`, targets `sampled` (default),
+  `rao-blackwell` (the objective with `cfm_target="rao-blackwell-v1"`) and `oracle`. The oracle
+  target draws `(t, q_t)` from `oracle.sample_paths` (the production path law on the toy, the
+  sampler A-F10L's `rho_v` uses) on a CPU generator seeded with the run seed, and regresses the
+  field on `oracle.velocity_at_times` in the production loss metric
+  (`conditional_flow_matching_loss`, unit block weights, as the objective). The M2 note's design
+  ("v*(X) at each path state") does not say which path sampler; the population minimizer is the
+  same (theory 2.9).
+- Default bit identity: a one-off capture before and after the change (tiny E1 and E2 models,
+  float64 and float32, 3 steps) gives bitwise-equal losses and field states.
+  `tests/test_oracle_distillation.py`: 11 passed (per-time oracle against the scalar one to
+  1e-12 on four toys including an unreduced basis and the `cartesian-v2` kernel; the
+  `rao-blackwell` and `oracle` losses against independent computations on the same draws; a
+  40-step distillation lowers `rho_v`; validation).
+- `phase_bc/c4_e1_lattice_gain.py --target` (and `--log-every`); its `--self-test` now takes two
+  training steps so that the target is exercised. The queue takes `ARM:FEATURES[:TARGET]` and
+  the moved venv path.
+- `phase_c/m3_run2_phase_flip.py` and `tests/test_phase_c_m3_run2.py` (3 passed: the field is
+  read at `t + shift` exactly once in both samplers, shift 0 changes nothing, the field is
+  restored afterwards; the decision rule and the replay gate).
+- Code fingerprint `2b8faedc46f4b31b1caaa8747d5a69babf5a88bee5687b5a2f811ca16ec30892`: sha256
+  of the sorted (`LC_ALL=C`) `sha256  path` lines of every `.py` file in `src/`, `scripts/` and
+  `tests/` plus the seven Phase C inputs (the F10 harness, `phase_a_gpu.py`,
+  `selector_phase_a.py`, the stored `phase_a_gpu.json`, the E1 runner and queue, the run-2
+  script); 259 files. It must be equal in the host's copy before launch.
+
+### E1 screens (development use: E1 is not held out; A-F10L ran it on 2026-10-26)
+
+Everything except the arm is the A-F10L protocol of `evaluate_heldout_f10.py`: the subject
+model (`truncated-v1` lattice head, `normalizer-v3`), the toy E1 (Pa-3 8c, three records,
+sigma_z 0.2, sigma_eta 0.12), 30 000 steps of batch 256, Adam with a cosine from 1e-3 to 1e-5,
+float32 on CUDA, 32 768 forward draws through 64 RK4 steps, the thresholds (z-TV <= 0.08,
+relative z moments <= 0.03, Fourier <= 0.025, outside window <= 0.005) and the verdict.
+Seed 0 only: these are screens. The runner then casts the field to float64 and reports the
+step-count, phase-flip, spectrum and stiffness diagnostics (`c4-m3-lattice-time.md`, section 7).
+References, A-F10L E1 on tcm-pc10 (`heldout_a_f10l/heldout_E1.json`): seed 0 z-TV 0.09468,
+lattice `rho_v(0.9)` 0.1115, `mean_loss_last_1000` 9.490149622917174; seed 1 0.09299 and
+0.1120; oracle control z-TV 0.00485; Monte Carlo SE of z-TV about 0.0055.
+
+| arm | `--arm` | `--time-features` | `--target` | change from the subject |
+|---|---|---|---|---|
+| M3 | baseline | band-limited-v1 | sampled | time features f_k = 1..8 |
+| C4 (i) | gain-48 | dyadic-v1 | sampled | \|A_kl\| <= 8 |
+| C4 (ii) | exact-bound | dyadic-v1 | sampled | \|A_kl(t)\| <= 4/3 + 1/(1 - t + 0.2) |
+| M2 D | baseline | dyadic-v1 | oracle | target v* on oracle path samples |
+| control | baseline | dyadic-v1 | sampled | none (the A-F10L subject) |
+
+No arm changes a parameter shape or the initialization's draws, so all start from the same
+weights. D's training draws differ from the others' (CPU generator, oracle sampler).
+
+**Control.** Expectation: it reproduces A-F10L seed 0 bit for bit (`mean_loss_last_1000` and
+z-TV equal to the stored values), the merged opt-in changes having bit-identical defaults by
+their CPU gates. If it does not, the arms are compared with the control instead of the stored
+references, and the difference is reported.
+
+**H-C4 (the review's).** Prediction: z-TV < 0.08 in at least one of C4 (i) and C4 (ii).
+Falsifier: z-TV >= 0.08 in both; then the lattice-head cap is not the cause of E1's z
+under-fit and C4 is rejected as its explanation. Secondary, in an arm that passes: lattice
+`rho_v(0.9)` < 0.05 (0.11 at the cap). A pass is a screen: a claim needs seeds 1 and 2 (A-F10L
+requires every seed) and then fresh toys under a new amendment, each registered first, with no
+threshold change. Expected in advance (section 3.3 of the note): arm (ii) leaves 0.49 % of the
+(t, z) mass beyond its cap on E1, arm (i) none.
+
+**H-M2 (D arm).** Prediction (C4's reading, from `m2-rao-blackwell.md` section 7): D fails,
+z-TV > 0.08, with lattice `rho_v(0.9)` >= 0.08. Falsifier: D passes (z-TV <= 0.08); then the
+target noise, not the head cap, limits E1, and seeds 1 and 2 decide (registered and approved
+separately). The note's prediction is over three seeds ("at least 2 of 3"); with seed 0 alone a
+failure is consistent with C4 but does not confirm it, which C4's own arms test directly.
+Reading of the four main arms together: C4 passes and D fails, the cap; C4 fails and D passes,
+the estimator; both pass, either change alone suffices on seed 0; both fail, neither, and the
+M3 arm's z-TV and the diagnostics are the next evidence.
+
+**H-M3 on E1 (M3 arm).** Predictions on the trained field: (a) median phase-flip ratio
+`D_64 / D_256` <= 3; (b) energy fraction near 64 and near 128 cycles <= 1e-4 each, at both state
+times; (c) median `r` <= 1.5 and median `S` >= 1.5. Falsifier: any of (a)-(c) fails; then
+band-limiting the inputs does not remove the step-count artefact on E1, and the stiffness probe
+says whether the error is stiffness. No direction is registered for its z-TV. For the dyadic
+arms the same statistics are reported without a prediction.
+
+### Run-2 phase flip (H-M3 on the production field)
+
+Inputs as G2: checkpoint `r3/v7_medium_run2/after-geometry.pt` (sha256 `119e249a...ba756`),
+mixed-v1 sampler, float32, the 50 validation records of the v7 store, 4 attempts each, request
+seeds `case_seed(20261530, record_id)`. Per attempt: unshifted solves at 63, 64, 65, 66 and 256
+steps, and solves with the field read at `t + d` and `t - d`, `d = 1/256`, at 64 and 256 steps;
+the sampler is unchanged (a wrapper shifts the time argument of the field's two entry points).
+
+Replay gate (read first): the unshifted 64-, 65- and 66-step solves reproduce G2's stored
+`latent_64_65` and `latent_65_66` (relative difference <= 1e-6) and decode stages for all 200
+attempts. If it fails, no summary is written and nothing is read.
+
+Primary statistic: the median, over attempts that decode in all nine solves, of
+`D_64 / D_256` with `D_N = |(q_N(+d) + q_N(-d)) / 2 - q_N(0)|` (latent norm, torus part by the
+shortest lift). Decision: "aliasing" if the median is >= 10, "no aliasing" if <= 3, otherwise
+"inconclusive". Calibration (the note's scalar toy): dyadic features 17 to 518; band-limited
+features at every stable stiffness 0.33 to 1.4. Prediction (the review's M3, G2's reading):
+"aliasing". Falsifier: median <= 3; then G2's ratio of 3.10 did not come from the commensurate
+time features, and the band-limited option is not supported as the fix for run 2's field.
+Reported without thresholds: the median spike ratio `S = |q63 - q65| / |q64 - q65|` (one-sided:
+below 1 supports aliasing, 1 or more does not exclude it), the replayed `rho`, the errors
+`E_N = |q_N - q_256|` and `E_64 / E_65`, the Cartesian 64-to-256 displacement, outcome flips,
+and the fraction of attempts with a ratio of 10 or more. Limits: 256 steps divides neither 64
+nor 128, so RK4 is exact there for pure-time features, but it does not resolve 128 cycles
+(f h = 1/2); the Jacobian probe is not run on run 2, and `E_N` stands in for stability (an
+unstable 64-step RK4 would give `E_64` of order one).
+
+What it decides: with "aliasing", the full MP-20 training should use `band-limited-v1` time
+features, which is an owner decision; no default changes here.
+
+### Hosting
+
+tcm-pc10 GPU, after a free-memory check (08:00 UTC: 79 MiB in use of 15 934 MiB, utilisation
+0 %, no compute process; CPUs oversubscribed by other users, load 20 on 12 threads). Code in a
+new folder `~/crystalatlas-phasec-20261128/code` on the shared home, the moved venv
+(`<shared-tree>/crystalatlas-gpu-20261025/venv`, read-only), run-2 inputs read
+from the moved tree; outputs in `~/crystalatlas-phasec-20261128/{e1,run2}`. Two E1 queues run
+side by side, each one arm at a time, each checking `e1/STOP` and at least 6000 MiB free before
+every arm, stopping on any failure and starting nothing else: queue A runs M3 then C4 (i);
+queue B runs D, then C4 (ii), then the control. The run-2 check is one job without a queue.
+Plumbing smoke tests before launch, not part of the measurement: the runner's `--self-test` for
+the four arm types (CPU, tiny field, two steps, numbers meaningless) and the run-2 script on one
+training record (`--partition train --limit 1`), which reads no registered record.
+
+Expected cost: about 2.2 h per E1 arm plus about 0.5 h of float64 diagnostics when pc10 was
+quieter (A-F10L: 7877 s and 8087 s per seed), so about 6-9 h of wall time for the two queues,
+more under the current CPU load; the run-2 check is about 1154 step-units per record against
+G2's 195, about 2 h (G2's part took 19 min).
+
+Regression check before launch (Mac, 9 files: `test_flow_oracle`, `test_flow_oracle_learned`,
+`test_rao_blackwell_targets`, `test_sampling_ode_steps`, `test_oracle_distillation`,
+`test_phase_c_m3_run2`, `test_time_features_band_limit`, `test_lattice_gain_schedule`,
+`test_mutation_suite_manifest`): 96 passed, 1 skipped (CUDA), 1 xfailed (the strict M3
+expectation), 0 failed. The host copy's fingerprint equals `2b8faedc...` (259 files).
+
+## Phase C: launch record (2026-11-28)
+
+Launched on tcm-pc10 at 08:27 UTC after a free-memory check (08:27:12 UTC: 79 MiB of 16 311 MiB
+in use, utilisation 0 %, no compute process; load average 19.9 from other users' CPU jobs):
+`run2.sh` (one job, 08:27:20), queue A (`baseline:band-limited-v1`, then `gain-48:dyadic-v1`;
+first arm 08:27:20, 15 855 MiB free) and queue B (`baseline:dyadic-v1:oracle`, then
+`exact-bound:dyadic-v1`, then the control `baseline:dyadic-v1`; first arm 08:27:40, 15 456 MiB
+free). Folder `~/crystalatlas-phasec-20261128` (`e1/`, `run2/`, `logs/`); `touch e1/STOP` stops
+both queues before their next arm.
+
+Changes between the registration and the launch, made before any registered number existed:
+- The first smoke run failed: the code copy had only `.py` files, and the full catalogue needs
+  the pinned spglib tables in `src/crystalatlas/_data/` (4 files, fingerprint `47077b64...`,
+  equal on both sides). They were copied and the smoke rerun.
+- The E1 runner's phase flip now also reports the per-draw ratio `ratio_D_64_over_D_256`.
+  Before, it reported only the quantiles of `D_64` and `D_256` separately, so the registered
+  statistic of H-M3 (a), the median of the per-draw ratio, could not be computed.
+- New `phase_c/phase_c_report.py` (`tests/test_phase_c_report.py`, 3 passed), which applies
+  the registered rules mechanically.
+- Code fingerprint at launch `2ef6b4cc24a3368852e9fe96b3e00aac70256fd8e9070542320efddc14e25856`
+  (261 files: the registered set plus the report script and its test), equal on the Mac and in
+  the host copy.
+
+Smoke tests (08:20-08:26 UTC, both exit 0): the runner's `--self-test` for the oracle arm on the
+host's CPU (plumbing; z-TV 0.594, meaningless), repeated on the Mac with the per-draw ratio;
+and the run-2 script on one training record (`--partition train --limit 1`, 4 attempts, 149 s
+of solves after a 223 s bind; 2 560 shifted field calls). **Disclosure:** the training-record
+smoke printed its summary: median per-attempt `D_64 / D_256` 87.8 (quartiles 26.1 and 147.4),
+decision "aliasing", median `S` 2.02, median `rho` 0.92. Training records are not registered
+data, and the thresholds and prediction above were written before this was seen. From the
+smoke's timing, the validation run takes about 2.1 h.
+
+Owner decision 2026-11-28 (after the launch): "keep the control arm". The control
+(`baseline:dyadic-v1`, sampled target, seed 0) stays last in queue B, as registered.
+
+## GPU throughput and scaling (2026-11-28; engineering, no registered quantity)
+
+In answer to the owner's "make sure you utilize the best of our resources and also our code is
+highly scalable using gpus". Speed only, on training-partition records, run 2's checkpoint,
+tcm-pc38 GPU while the full compile used its four cores
+(`phase_c/profile_gpu_v7.py`, log `~/crystalatlas-phasec-20261128/logs/profile_pc38.log`).
+
+| CSP sampling, attempts per solve | 20 | 80 | 320 |
+|---|---|---|---|
+| attempts per second | 1.39 | 2.13 | 2.42 |
+| GPU busy (NVML utilization) | 19 % | 51 % | 56 % |
+
+| training, run 2's configuration | batch 16 | batch 64 |
+|---|---|---|
+| composition: s/step, records/s, GPU busy | 0.23, 70, 8 % | 0.68, 93, 8 % |
+| cover | 0.41, 39, 8 % | 1.25, 51, 9 % |
+| geometry | 0.28, 58, 16 % | refused: dense workspace 2.95 GB over the 2.0 GB budget |
+
+Both are bound by host-side work in the GPU process, not by the GPU. A first attempt that traced
+every CUDA kernel with `torch.profiler` grew to 39 GB of pc38's 46 GB and was stopped; the
+compile's four workers were unaffected (38 080 rows done, no error), and busy time is now
+sampled from NVML.
+
+Exact sharding of the CSP evaluation: `evaluate_csp_research_v7.py --shard I/N` (every N-th
+record of the selection from the I-th; recorded in the header) and
+`scripts/merge_csp_shards_v7.py` (checks one header, indices 0..N-1, that the record lists
+rebuild the recorded selection by size and sha256, and each shard's exact case set; orders the
+cases as one run, recomputes the summaries, merges the structure exports). A case depends only
+on its record, track, protocol and checkpoint, so the merge is one run's result:
+`tests/test_csp_shards_v7.py` (2 passed) checks equal cases and summaries (up to wall times) and
+bit-identical exported structures; 28 CSP tests pass.
+
+Cross-host bit identity: run 2's sampler on one training record (4 attempts, 9 solves each:
+`m3_run2_phase_flip.py --partition train --limit 1`) gives bit-identical rows on tcm-pc10 and
+tcm-pc38 (2026-11-28, 10:08-10:13 UTC). Shards of that code path from the two hosts can be
+merged.
+
+Provenance note, Phase C (2026-11-28, 10:32-10:33 UTC): while preparing the training-speed work
+below, three changed files (`tokenization.py`, `training_objectives.py`, `train_research_v7.py`;
+their defaults bit-identical) were synced by mistake into the Phase C code folder. The launch
+versions were restored about a minute later: rebuilt by reversing the edits, each equal to its
+registration hash, and the folder's fingerprint is `2ef6b4cc...` again. No arm started in that
+window (the queue logs show only the two 08:27 launches), and running processes import their code
+at launch. The scaling work now has its own folder, `~/crystalatlas-scaling-20261128`.
+
+## Result of Phase C: M2 oracle-distillation arm on E1, seed 0 (run 2026-11-28, read 2026-11-28)
+
+tcm-pc10, queue B, 08:27-10:36 UTC (training 3263 s; A-F10L's sampled objective took 7877 s),
+no error. Output `phase_c/results/E1_baseline_dyadic-v1_oracle_seed0.json` (sha256
+`c2caf86a...`). Arm: the A-F10L subject (`baseline`, dyadic time features, |A_kl| <= 4/3),
+target `oracle`.
+
+| | z-TV | rel. z mean | rel. z second | Fourier max | outside | lattice rho_v(0.9) | verdict |
+|---|---|---|---|---|---|---|---|
+| D, oracle target | **0.0055** | 0.0101 | 0.0008 | 0.0069 | 0.0 | **0.0001** | **pass** |
+| A-F10L seed 0, sampled (reference) | 0.0947 | | | | | 0.1115 | fail |
+| oracle control (floor) | 0.0048 | | | | | | |
+
+`rho_v` (total) is at most 1e-4 at every registered time, the torus part 0.0198 at t = 0.99.
+
+**H-M2 (C4's prediction for D, "D fails"): falsified on seed 0.** z-TV 0.0055 is at the oracle
+control's floor (Monte Carlo SE about 0.0055), against 0.0947 with the sampled target. With the
+same field, the same lattice cap and the same budget, the exact target removes E1's z under-fit:
+on this toy the head cap does not limit the representation, and the sampled target's noise
+limits the estimate. As registered, this is a screen: seeds 1 and 2 decide, and they need a
+registration and the owner's approval. Not shown: why the cap does not bind. One possible
+reason, not tested: the slope of the lattice velocity also comes from the bounded term
+`R tanh(.)` (R = 8), whose state dependence the per-entry cap on `A` does not bound.
+
+Diagnostics, reported without a prediction for this arm: median per-draw `D_64 / D_256` 2.41
+(p90 4.57), median `r` 0.96, median `S` 1.11; time spectrum energy near 64 and 128 cycles 0.0
+(to 1e-6) at both state times, 99.998 % at most 8 cycles: trained on the exact target, the
+dyadic-feature field learned a smooth time dependence. Stiffness: largest `-Re(lambda) h` 15.0,
+3 of 64 steps beyond the RK4 real-axis limit 2.785, without visible endpoint error.
+
+What follows (owner decision): seeds 1 and 2 of D; the `rao-blackwell` arm (R), the target
+noise reduction that production data allow, since the oracle exists only for toys.
+
+## Phase C: M2 oracle-distillation arm, seeds 1 and 2 on E1 (registered 2026-11-28, before either seed ran)
+
+Owner request 2026-11-28: "register seeds 1 and 2 for the oracle arm". These are the seeds that
+decide the seed-0 screen above (A-F10L's rule: a pass needs every seed).
+
+Protocol: exactly seed 0's (A-F10L protocol, `--arm baseline --time-features dyadic-v1 --target
+oracle`, 30 000 x 256, float32 CUDA, the same diagnostics), from the unchanged Phase C code
+(folder fingerprint `2ef6b4cc...`), one process: `c4_e1_lattice_gain.py E1 ... --seeds 1,2
+--stop-file e1/STOP`, seed 1 then seed 2, the JSON rewritten after each seed. Host tcm-pc38
+(GPU free at 10:55 UTC: 15 442 MiB; the full compile is finishing its last chunks there). Seed 0
+ran on tcm-pc10; each seed is read against the fixed thresholds, so the reading needs no
+cross-host bit identity (the sampler's was shown on 2026-11-28; the trainer's is not checked).
+References with the sampled target: A-F10L seed 1 z-TV 0.0930, lattice rho_v(0.9) 0.1120
+(A-F10L ran no seed 2); oracle control 0.0048; Monte Carlo SE of z-TV about 0.0055.
+
+**Hypothesis (from seed 0): on E1 the sampled target's noise, not the lattice-head cap or the
+representation, limits the z-marginal.**
+
+Prediction, each of seeds 1 and 2: (a) the A-F10L verdict passes, in particular z-TV <= 0.08;
+(b) z-TV <= 0.02, about three Monte Carlo SE above the oracle floor (seed 0: 0.0055); (c)
+lattice `rho_v(0.9)` <= 0.01 (seed 0: 0.0001; sampled target 0.11).
+
+Decision: **confirmed on E1** if (a) holds on both seeds (with seed 0, all three pass, the A-F10L
+rule); "at the floor" in addition if (b) and (c) hold on both. **Falsified** if z-TV > 0.08 on
+either seed: the seed-0 pass was not robust, and the explanation is not supported. Either way,
+E1 is development data: a claim needs fresh toys under a new amendment, registered first.
+Reported without a prediction: the diagnostics of seed 0's entry, and the training time.
+
+Launch record: `seeds12.sh` on tcm-pc38 at 10:55:59 UTC (15 430 MiB free; code fingerprint
+`2ef6b4cc...` checked in the job itself), output `e1/E1_baseline_dyadic-v1_oracle_seeds1-2.json`.
+
+## Phase C: two arms that test the target-noise reading on E1, seed 0 (registered 2026-11-28, before either ran)
+
+Owner approval 2026-11-28: "Yes, register both", in answer to registering the Rao-Blackwell arm
+and the batch-size arm on E1. Development use (E1 is not held out); seed 0 first; every pass is a
+screen that needs seeds 1 and 2 and then fresh toys, each registered first. Everything not named
+is the A-F10L protocol (as for the oracle arm), from the unchanged Phase C code (fingerprint
+`2ef6b4cc...`). References: A-F10L seed 0 (sampled target, batch 256) z-TV 0.0947, lattice
+`rho_v(0.9)` 0.1115; oracle arm seed 0 z-TV 0.0055; oracle control 0.0048; Monte Carlo SE about
+0.0055. If the control arm does not reproduce A-F10L seed 0 bit for bit, both arms are compared
+with the control instead.
+
+**R: the Rao-Blackwell target** (`--target rao-blackwell`, i.e. `cfm_target="rao-blackwell-v1"`:
+the exact conditional target `E[U | X, m]` given the record and the action; batch 256).
+Hypothesis: most of E1's target noise is the base and endpoint-kernel noise that `E[U | X, m]`
+removes; the mixture noise it keeps (which of the three records, and which of the four residual
+actions, produced the path) is small on E1, whose records are at least 0.7 apart in z against
+sigma_z = 0.2. Prediction: (a) z-TV <= 0.08; (b) lattice `rho_v(0.9)` <= 0.05. Falsifier: z-TV >
+0.08; then removing the base and kernel noise is not enough, the mixture noise matters, and the
+record-posterior mixture target (open item 2 of the M2 note, not implemented) is the next step.
+
+**B4: four times the samples per step** (`--target sampled --batch 1024`; 30 000 steps, the same
+learning-rate schedule). Hypothesis: with the sampled target, E1's error at batch 256 is limited
+by the per-step gradient noise. Prediction: z-TV <= 0.06. The excess over the oracle floor
+(about 0.090) falls by at least a third: to about 0.022 if the excess scales with the gradient
+noise's variance, to about 0.045 with its standard deviation. Falsifier: z-TV >= 0.078 (not
+below the reference by 3 Monte Carlo SE); then more samples per step at the same step count do
+not help, the limit is not per-step noise (it may be the step budget or the schedule), and the
+noise reading of the oracle arm needs revision. Between 0.06 and 0.078: partial, reported so.
+
+Reported for both without a prediction: the full verdict, `rho_v` at every registered time, the
+diagnostics and the training time.
+
+Hosting: tcm-pc38 GPU, two single-process jobs from the Phase C folder, each checking `e1/STOP`
+and at least 6000 MiB free before it starts, outputs
+`e1/E1_baseline_dyadic-v1_rao-blackwell_seed0.json` and
+`e1/E1_baseline_dyadic-v1_batch1024_seed0.json`. They share the GPU with seeds 1 and 2 of the
+oracle arm. Expected cost: R about 3-4 h; B4 about 3-4 times as long per step (the sampled
+objective's per-record work grows with the batch), so about 9-14 h.
+
+Launch record: plumbing self-test of R on E1 (Mac CPU, tiny field, two steps; numbers
+meaningless) passed. On tcm-pc38 (11:02 UTC; 13 867 MiB free): R
+(`arm.sh E1_baseline_dyadic-v1_rao-blackwell_seed0 --target rao-blackwell`, 11:02:28) and B4
+(`arm.sh E1_baseline_dyadic-v1_batch1024_seed0 --target sampled --batch 1024`, 11:02:43, 4.1 GB
+on the GPU), both with code fingerprint `2ef6b4cc...` checked in the job.
+
+## Phase D: the full MP-20 store is compiled (2026-11-28)
+
+tcm-pc38, 4 workers, resumed work directory on the shared home; 27 471 s of wall time for the row
+stage (106 056 s of row computation, slowest row 290 s), 29 750 s in all; no error. Receipt
+`research_full_2026-11-26/compile/mp20-full-v7-compilation.json` (sha256 `f1e2fd64...`); store
+`~/crystalatlas-mp20full-20261127/mp20-full-v7-store`; cover label policy `origin-rule-v1` (the
+default). 44 023 of 45 229 rows compiled, 1 206 rejected:
+
+| upstream partition | source rows | records | rejected |
+|---|---|---|---|
+| train | 27 136 | 26 449 | 687 (2.53 %) |
+| validation | 9 047 | 8 771 | 276 (3.05 %) |
+| test | 9 046 | 8 803 | 243 (2.69 %) |
+
+No row was merged or moved between partitions (the published split is kept verbatim). Rejections
+by reason: 538 symmetry or Wyckoff classification changing inside the frozen tolerance window,
+186 primitive canonical vector sets over the resource limit, 172 canonical representatives on a
+ranking-bin boundary, about 270 identity-guard ambiguities (an orbit parameter or metric
+coordinate within its certified guard of a cell boundary), 36 with nu beyond the selector
+vocabulary, the rest smaller. Overlap with train: 1 755 test records and 1 722 validation
+records share a composition with a training record; none shares a polymorph.
+
+Benchmark consequence: the standard denominator is all 9 046 test structures, so the 243
+rejected test rows count as misses; the largest reachable match rate is 8 803 / 9 046 = 97.31 %.
+The same holds for any code that refuses a structure; it is reported with every number.
+
+## Result of Phase C: run-2 phase flip (run 2026-11-28 08:27-11:36 UTC, read 2026-11-28)
+
+tcm-pc10, one job, exit 0. Output `phase_c/results/m3_run2_phase_flip.json` (sha256
+`dafaf1e3...`). **Replay gate: passed** (200 of 200 attempts reproduce G2's stored distances and
+stages; largest relative difference 0.0).
+
+**Decision: "aliasing"** (registered rule: median D_64 / D_256 >= 10). Median per-attempt
+D_64 / D_256 = 273 (quartiles 163, 444; 195 attempts measured), and 99.0 % of attempts are at
+10 or more; toy calibration: dyadic 17-518, band-limited 0.33-1.4. **The prediction holds**; the
+falsifier (median <= 3) is not met. Reported: spike S median 0.39 (below 1: q64 is the outlier),
+replayed rho 3.10, E_64 / E_65 median 3.74; errors to the 256-step solution (median, latent)
+63: 0.0058, 64: 0.0215, 65: 0.0063, 66: 0.0036; Cartesian 64-to-256 median 0.040 A against
+0.012 A at 65 steps; 3 outcome flips. The 64-step solutions of run 2's production field carry an
+aliasing error from the commensurate dyadic time features (f = 64, 128), about 3.5 times the
+error of a neighbouring step count. What it decides (owner): the full MP-20 training should use
+`band-limited-v1` time features; no default changes here.
+
+## Owner decision: dense geometry workspace cap 8 GB for new runs (2026-11-28)
+
+Owner, 2026-11-28: "raise the workspace cap to 8 GB" (decision D7 of
+`research_full_2026-11-26/FULL_TRAINING_PLAN.md`; the 2 GB cap refused geometry batch 64, which
+needed 2.95 GB). Implemented as a run-level value, not a new default: `train_research_v7.py
+--geometry-workspace-bytes 8000000000` sets `NumericsConfig.max_geometry_workspace_bytes` in the
+run's scientific config (and fingerprint), and every tool that rebuilds a run from its contract
+(`run_config`: the CSP evaluator, the Phase A binder) reads it back. The numerics default stays
+2 000 000 000, so run 2 and every earlier run rebuild with their stored fingerprints
+(`tests/test_geometry_workspace_option.py`, 3 passed; 24 related tests pass). The cap also
+sizes the sampler's padded chunks, so a run trained with 8 GB samples with larger chunks.
+
+## Result of Phase C: M3 arm on E1, seed 0 (run 2026-11-28 08:27-14:08 UTC, read 2026-11-28)
+
+tcm-pc10, queue A, no error (training 16 231 s). Output
+`phase_c/results/E1_baseline_band-limited-v1_seed0.json` (sha256 `fe2b26e6...`). Arm: the
+A-F10L subject with `band-limited-v1` time features, sampled target.
+
+**H-M3 on E1: the prediction holds** (all three registered checks): (a) median per-draw
+`D_64 / D_256` = 1.000 (<= 3; run 2 with dyadic features: 273); (b) energy near 64 and near
+128 cycles 2e-11 and 3e-13 at both state times (<= 1e-4); (c) median `r` = 1.14 (<= 1.5; a smooth
+field gives 1.08) and median `S` = 2.10 (>= 1.5). Stiffness: largest `-Re(lambda) h` 0.40, no
+step beyond the RK4 limit. With band-limited inputs the trained field is smooth in time and the
+64-step solution is in RK4's asymptotic regime.
+
+Reported, no direction registered: z-TV 0.0932 (A-F10L verdict fails; the dyadic reference
+0.0947), lattice `rho_v(0.9)` 0.1096 (0.1115). Band-limiting removes the step-count artefact and
+leaves E1's z under-fit unchanged, as the oracle arm's reading (target noise) expects.
+
+Together with run 2's "aliasing" result, this supports decision D1 of the full-run plan
+(`band-limited-v1` time features); the decision is the owner's.
+
+## Result of Phase C: M2 oracle arm, seeds 1 and 2 (run 2026-11-28 10:56-14:50 UTC, read 2026-11-28)
+
+tcm-pc38, one process, exit 0. Output `phase_c/results/E1_baseline_dyadic-v1_oracle_seeds1-2.json`
+(sha256 `cfb91311...`).
+
+| seed | z-TV (<= 0.02) | lattice rho_v(0.9) (<= 0.01) | A-F10L verdict |
+|---|---|---|---|
+| 0 (read earlier) | 0.0055 | 0.0001 | pass |
+| 1 | 0.0123 | 0.0012 | pass |
+| 2 | 0.0154 | 0.0039 | pass |
+
+**Decision: confirmed on E1, at the floor.** (a) holds on both seeds, so all three seeds pass,
+A-F10L's rule; (b) and (c) hold on both. The falsifier (z-TV > 0.08 on either seed) is not met.
+On E1 the exact target removes the z under-fit that the sampled target leaves (A-F10L: 0.0947 and
+0.0930 on seeds 0 and 1): the limit is the sampled target's noise, not the field or its lattice
+cap. E1 is development data; a claim needs fresh toys under a new amendment, registered first.
+What it implies for production (where no oracle exists): the variance of the training target
+is the lever, through the Rao-Blackwell target (R, running) and larger batches (B4, running).
+
+## Phase C: C4 (ii) exact-bound arm on E1, seed 0 (run 2026-11-28 10:36-15:47 UTC, read 2026-11-28)
+
+tcm-pc10, queue B, no error (training 14 428 s). Output
+`phase_c/results/E1_exact-bound_dyadic-v1_seed0.json` (sha256 `3fb2eef1...`). Arm: lattice gain
+`|A_kl(t)| <= 4/3 + 1/(1 - t + 0.2)`, dyadic time features, sampled target.
+
+z-TV **0.1269** (A-F10L verdict fails on z-TV; the reference with the 4/3 cap 0.0947), lattice
+`rho_v(0.9)` 0.1212 (0.1115). Worse than the reference, not better. Diagnostics (no prediction
+for this arm): median phase-flip ratio 10.8, median r 4.53, median S 0.57 (the dyadic aliasing
+signature), and the largest `-Re(lambda) h` along the 64-step trajectories 17.6, beyond the RK4
+real-axis limit 2.785: the larger gain near t = 1 made the trained field stiffer than 64 RK4
+steps integrate stably. **H-C4 is not yet read**: it needs C4 (i) (gain 48, running). If C4 (i)
+also has z-TV >= 0.08, H-C4 is falsified, as registered.
+
+### Training-step speed options, measured (2026-11-28, tcm-pc38; speed only, training records)
+
+Three opt-in options, each recorded in the objective contract and each equal to the default to
+rounding (tests: `test_fused_composition.py`, `test_fused_cover.py`, `test_batched_cfm_paths.py`;
+the default is bit-identical to the pre-edit sources in all three phases): fused composition
+loss (one network call per mixed batch instead of one per topology part), fused cover loss (one
+selector call per memory-bounded chunk of parts, padded exactly), batched geometry paths. Plus,
+bit-identical and always on: a codec cache of exact composition encodings and one device check
+per objective call. Measured with run 2's configuration, mixed batching; the GPU was shared with
+registered arms, so absolute rates are pessimistic, and each comparison below ran under the same
+load (records/s):
+
+| phase | batch 16 | batch 32 | batch 64 | batch 256 |
+|---|---|---|---|---|
+| composition, per-part (default) | 76 | | 93 | 78 |
+| composition, fused | 296 | 452 | 718 | 815 |
+| cover, per-part (default), same load as fused | 8.9 | | 10.1 | 10.1 |
+| cover, fused | 79-107 | 139 | 175 | |
+| geometry, per-record paths (default) | 48.8 | 59.7 | 65.8 | |
+| geometry, batched paths | 58.0 | 69.4 | 69.8 | |
+
+Geometry batch 64 runs with the 8 GB workspace cap (it was refused at 2 GB). The geometry phase
+is now the bottleneck: its step time grows linearly with the batch from batch 32 on (per-record
+draws, the padded-copy loop and the lattice metrics remain per record). Outputs in
+`phase_c/results/scaling/`.
+
+## Result of Phase C: R (Rao-Blackwell target) on E1, seed 0 (run 2026-11-28 11:02-17:29 UTC, read 2026-11-28)
+
+tcm-pc38, exit 0 (training 19 126 s on a shared GPU). Output
+`phase_c/results/E1_baseline_dyadic-v1_rao-blackwell_seed0.json` (sha256 `223b78b8...`).
+
+z-TV **0.0913** (A-F10L verdict fails; sampled reference 0.0947, oracle 0.0055), lattice
+`rho_v(0.9)` **0.1074** (0.1115; oracle 0.0001). **The registered falsifier holds** (z-TV > 0.08):
+removing the base and endpoint-kernel noise is not enough on E1. What `E[U | X, m]` keeps -- which
+of the three records, and which of the four residual actions, produced the path -- carries most of
+E1's target noise: at t = 0.9 the three records' conditional targets differ by about 2.4 times
+their z separation (0.6-0.8), and the oracle, which averages over records and actions, removes it.
+As registered, the record-posterior mixture target (open item 2 of the M2 note, not implemented)
+is the next step for E1. Diagnostics (no prediction): phase-flip ratio 47.7, r 3.51, S 0.36
+(dyadic aliasing), largest `-Re(lambda) h` 22.4.
+
+Caveat for production, not a registered reading: E1 has three records per context by design;
+the R1_LOG pilot found the MP-20 lattice law at fixed composition and cover almost always one
+record, where the record-mixture term is zero and `E[U | X, m]` is the whole conditional target.
+Whether `rao-blackwell-v1` helps on MP-20 is therefore not settled by E1 (decision D2 stays open).
+
+Geometry step, second round (2026-11-28): within `geometry_path_batching="batched-v1"` every period
+basis is now validated once, row-wise, before the draws (which skip their own checks: the same
+draws bit for bit, `test_a_prevalidated_basis_draws_the_same_bits`), and lattice metrics are
+batched per lattice chart instead of per identical bridge (equal to rounding); always on and
+bit-identical, the exact targets are cached as device tensors (clones returned). 149 regression
+tests pass; the default is bit-identical to the pre-edit sources in all three phases. Batch 64 on
+tcm-pc38 under one load (only B4 sharing the GPU; composition 719 and 739, cover 208 and 212
+records/s in the two runs): geometry per-record 0.785 s/step, 73.5 records/s; batched 0.615
+s/step, **93.8 records/s (+28 %)**. An earlier pair whose load changed mid-way (the R arm ended
+between them) is discarded. Still per record: the residual-action draws (several host reads each)
+and the float64 rank certificate's SVD on the GPU.
+
+Geometry step, third round (owner, 2026-11-28: "Yes, do it", in answer to removing the
+residual-action draw syncs at the price of a new random stream with the same law):
+`geometry_path_batching="batched-v2"` draws each record's residual action as uniform digits of its
+`ResidualActionTable` from the CPU stream (the global one, which the trainer checkpoints, when no
+generator is given) and moves all actions to the GPU in one copy per step. Same law: over 400
+draws per group element, the digit sampler and the legacy sampler both reach exactly the certified
+group, each within a 6-sigma chi-square bound of uniform (`test_table_digits_draw_the_uniform_law_
+of_the_legacy_sampler`); `batched-v1` keeps the legacy draws. 79 regression tests pass; the default
+is bit-identical. Batch 64 on tcm-pc38 under the load of the earlier pair (composition 690, cover
+214 records/s): geometry 0.590 s/step, **97.8 records/s**, against 93.8 for `batched-v1` (+4 %)
+and 73.5 per record. The draw syncs cost little on a lightly loaded GPU; the stream change is
+not worth 4 % for the full run, where `batched-v1` (the default's draws) is recommended.
+
+## Result of Phase C: the last three arms and the registered readings (read 2026-11-29)
+
+All Phase C jobs finished without error (queue A 19:00, queue B 20:22, B4 21:19 UTC on
+2026-11-28). Report `phase_c/results/phase_c_report.json` (`phase_c_report.py`, sha256
+`bf69f6df...`); outputs `E1_gain-48_dyadic-v1_seed0.json` (`5ad1ee7f...`),
+`E1_baseline_dyadic-v1_seed0.json` (control, `1b86ece5...`),
+`E1_baseline_dyadic-v1_batch1024_seed0.json` (`9374c274...`).
+
+- **Control: reproduces A-F10L seed 0 bit for bit** (`mean_loss_last_1000` 9.490149622917174
+  and z-TV 0.09468187547322345, equal as floats), on tcm-pc10 with the merged code: every arm is
+  compared with the stored references, as registered.
+- **H-C4: falsified.** z-TV 0.1240 (C4 (i), gain 48) and 0.1269 (C4 (ii), exact bound), both
+  above 0.08 and both worse than the 4/3 cap's 0.0947. The lattice-head cap is not the cause of
+  E1's z under-fit; C4 is rejected as its explanation. (C4 (i): largest `-Re(lambda) h` 3.3, just
+  beyond RK4's 2.785; C4 (ii): 17.6.)
+- **H-M2 (C4's prediction for the oracle arm): falsified** on seed 0, and the oracle arm is
+  confirmed at the floor on seeds 1 and 2. Registered joint reading: **"the estimator (C4 fails,
+  D passes)"**.
+- **H-M3 on E1: holds** (read earlier). **Run 2: aliasing** (read earlier).
+- **R: falsified** (z-TV 0.0913, read earlier).
+- **B4: falsified.** z-TV **0.0892** (registered falsifier: >= 0.078), lattice `rho_v(0.9)` 0.1055:
+  four times the samples per step, at the same 30 000 steps and schedule, lower the error by 6 %
+  of its excess. As registered: the limit is not the per-step gradient noise (it may be the step
+  budget or the schedule), and the noise reading of the oracle arm needs revision.
+
+What the four noise arms show together: with the exact target the field reaches the floor in the
+same steps; with the sampled target neither removing the base and kernel noise (R) nor four times
+the samples per step (B4) moves z-TV off 0.09. So "target noise" as per-step variance does not
+explain the gap. Two readings remain, and one experiment separates them: (a) the sampled
+training stops short of its own optimum (a budget, schedule or implicit-bias effect of noisy
+regression), or (b) the production objective's population minimizer on E1 is not the oracle's
+v* (a mismatch between the objective's law and the oracle's). Under (a) the oracle-trained field
+has the lower production CFM loss; under (b) the higher. A paired evaluation of both trained
+fields on the same production draws decides it; it needs the trained fields saved (the runner
+does not save them) and a registration first.
+
+## Phase C diagnostic: does sampled-target training stop short of its optimum, or is the objective's optimum not the oracle's law? (registered 2026-11-29, before any of its numbers)
+
+Owner approval 2026-11-29: "Yes, run it", in answer to running the paired-loss diagnostic on both
+GPUs before full MP-20 training. Development use (E1).
+
+Fields. The runner gains an opt-in `--save-field` (the trained float32 state dict, saved before the
+float64 diagnostics; nothing else changes). Two reruns save their fields: (1) the oracle arm,
+seed 0, on tcm-pc10, where it first ran; it must reproduce that run bit for bit (z-TV
+0.005511776069152293, read from the JSON as a float); (2) the sampled control, seed 0, on tcm-pc38;
+reproducing A-F10L seed 0 (tcm-pc10) bit for bit there is the first cross-host check of training,
+reported, and the field is used either way.
+
+Statistic. `phase_c/paired_cfm_loss.py`: 2000 batches of 256 (512 000 draws), seed 20261129,
+float32 on CUDA, the production batched objective called exactly as in training, once per field
+with the same generator seed (states and sampled targets equal bit for bit, checked); `W` the
+production metric (checked against the objective's per-sample loss); `v*` the oracle's exact
+velocity. Per field: `E l(v)`, the excess `E||v - v*||_W^2`, and the cross term
+`C(v) = E l(v) - E l(v*) - E||v - v*||_W^2` (standard errors from per-sample values); the paired
+`D = E[l(v_oracle) - l(v_sampled)]` with its standard error. Self-test (CPU, two random tiny
+fields, 24 draws): consistency 0.0, cross terms within 1 SE of zero; numbers otherwise meaningless.
+
+Decision. (a) "the sampled training stops short of its optimum": D < 0 by more than 3 SE and
+both cross terms within 3 SE of zero. (b) "the objective's optimum on E1 is not v*": D > 0 by
+more than 3 SE, or either cross term more than 3 SE from zero. Otherwise inconclusive.
+Prediction: (a), which the harness's design asserts (the oracle is the law the production
+objective samples). Falsifier: (b). Under (a) the next question is the budget and schedule
+(longer training, an EMA); under (b) the mismatch must be found before any CSP-accuracy claim on
+the production objective.
+
+Cost: the two reruns in parallel (about 1 h and 3.5 h), then about 30 min for the evaluation.
+
+Launch record: code folder `~/crystalatlas-phasec2-20261129` (267 files, fingerprint
+`853415625642...`, equal on the Mac and the host; the Phase C folder is untouched). 03:38 UTC on
+2026-11-29, both hosts idle (load 0.1, 15.9 GB free each): the oracle rerun on tcm-pc10
+(`arm.sh E1_baseline_dyadic-v1_oracle_seed0_saved --target oracle --save-field ...`) and the
+sampled control on tcm-pc38 (`arm.sh E1_baseline_dyadic-v1_seed0_saved --target sampled
+--save-field ...`). The paired evaluation starts after both, on a free GPU.
+
+## Phase C diagnostic: orthogonality of U - v* under the production draws on E1 (registered 2026-11-29, before the E1 run)
+
+The CFM population minimizer is `E[U | X]` under the law the objective samples; the F10 harness
+assumes that law is the oracle's, so that `E[U - v*(X) | X] = 0`. `phase_c/orthogonality_check.py`
+tests it on the production batched objective's own draws, called exactly as in `train_on_toy`
+(the field's predictions are unused, so a tiny untrained field suffices): for each velocity
+component (E1: `U_z0`, `U_eta0`) and 11 test functions of X (1, t, 1[t > 0.8], 1[t < 0.2], z, t z,
+z^2, tanh 4z, sin and cos of 2 pi a, sin 4 pi a; a the lattice coordinate of eta), the mean of
+`(U_c - v*_c) g(X)` with its standard error. 400 batches of 256 (102 400 draws), seed 20261129,
+float64 on the Mac CPU (about two minutes; a smoke run on E2 with 96 draws checked the plumbing,
+max |z| 2.1 over 42 tests, numbers not read). 22 tests.
+
+Prediction (the harness's assumption): every z-score is standard normal, max |z| < 4.5 (22
+standard normals exceed 4.5 with probability about 1.5e-4). Falsifier: some |z| >= 5; then `v*` is
+not `E[U | X]` under the production draws, located by component and test function, which would
+explain the sampled arms' plateau (reading (b) of the paired diagnostic). Between 4.5 and 5:
+inconclusive, rerun with four times the draws.
+
+## Result: orthogonality of U - v* on E1 (run and read 2026-11-29)
+
+Mac CPU, float64, 102 400 draws of the production batched objective, 22 tests; output
+`phase_c/results/orthogonality_E1.json` (sha256 `2f740138...`). **The prediction holds:** max |z|
+1.34 (`U_eta0 x tanh(4 z0)`; registered bound 4.5), every residual mean at most 0.0017 in size
+with standard errors 0.0005-0.0022 (`U_z0 x 1`, `U_eta0 x 1` included). Under the production
+objective's own draws, the oracle's `v*` is `E[U | X]` to about 0.003 in every tested direction:
+the objective's population minimizer on E1 is the oracle's law, and reading (b) of the paired
+diagnostic is not supported. The plateau of the sampled arms (z-TV 0.09 with the sampled,
+Rao-Blackwell and 4x-batch targets, against the oracle target's 0.006-0.015 with the same field,
+budget and schedule) is then an optimization effect of training on a noisy target; the paired
+evaluation measures its size.
+
+## Result: paired production-CFM losses of the oracle-trained and sampled-trained E1 fields (run and read 2026-11-29)
+
+Reruns. The oracle arm (tcm-pc10, 03:38-05:01 UTC, exit 0) reproduces Phase C oracle seed 0 bit
+for bit: z-TV 0.005511776069152293 (equal as floats) and the same mean losses at all 30 logged
+steps, so its saved field is the Phase C field. The sampled control on tcm-pc38 has the same mean
+losses as the Phase C control (tcm-pc10, itself bit-identical to A-F10L seed 0) at all 30 logged
+steps, to the 6 printed significant figures; the bit-level cross-host check (z-TV
+0.09468187547322345) waits for its diagnostics. Both fields were saved before the diagnostics.
+
+Evaluation. tcm-pc10, 05:01:50-05:09:04 UTC (429 s), `paired.sh` as registered, started after the
+oracle rerun had finished (exit 0) with the GPU free (15 855 MiB, no compute processes) while the
+tcm-pc38 rerun's diagnostics continued (they cannot change its saved field). Output
+`phase_c/results/paired_E1.json` (sha256 `44bbadd3...`), read mechanically by
+`phase_c_report.py --paired` (the registered rule; test `test_the_paired_rule`). States and
+sampled targets were equal for both fields in every batch (checked); the recomputed loss matches
+the objective's per-sample loss to 3.0e-7 relative (float32 rounding).
+
+| 512 000 draws | oracle-trained | sampled-trained |
+|---|---|---|
+| `E l(v)` | 9.46268 +- 0.0126 | 9.48667 +- 0.0126 |
+| excess `E ||v - v*||_W^2` | 2.31e-5 +- 0.04e-5 | 0.02572 +- 0.00007 |
+| cross term `C(v)` | +1.6e-5 +- 2.3e-5 (z 0.70) | -0.0017 +- 0.0011 (z -1.51) |
+
+`E l(v*)` = 9.46264 +- 0.0126. Paired `D = E[l(v_oracle) - l(v_sampled)]` = **-0.02398 +- 0.00113
+(z -21.3)**.
+
+**Reading (a), as predicted: the sampled training stops short of its optimum.** D < 0 by 21 SE
+and both cross terms lie within 3 SE of zero (largest |z| 1.51). With the orthogonality result,
+the production objective's optimum on E1 is `v*`, and the oracle-trained field is nearer to it:
+its excess is about 1100 times smaller, and equals its own last-1000-step distillation loss
+(2.31e-5), as it must on the same law. The sampled field's excess, 0.026, is 0.27 % of the
+irreducible loss and 1/22 of the standard deviation of one batch's mean loss (0.56 at batch 256;
+per-draw SD 9.0), so the sampled training cannot see it in its own loss curve.
+
+Where the excess sits (descriptive, from the Phase C per-time errors; not a registered
+statistic): the sampled field's torus relative velocity error is 0.69 at t = 0.7 and 0.9 and 0.76
+at t = 0.95, against 1e-4 to 8e-4 for the oracle-trained field; its lattice error peaks at t = 0.9
+(0.11). The Rao-Blackwell and 4x-batch arms leave the torus error at 0.69 and 0.57-0.60. The gap
+is mostly in the coordinate (torus) block at late times.
+
+As registered, the next question is the budget and schedule (longer training, an EMA) and the
+noise mechanism; nothing is registered yet (owner decision).
+
+Correction (2026-11-29, same day, before any further use): the last paragraph's "the gap is mostly
+in the coordinate (torus) block at late times" overstates the evidence. The per-time errors are
+relative to each block's own `||v*||`, which differ between the blocks, so they do not say how the
+excess of 0.026 divides between the lattice and torus blocks or over time. That split has not
+been measured. What the per-time errors do show: the sampled field's torus velocity is wrong by
+69-76 % of its size at t = 0.7-0.95, and its lattice velocity by at most 11 %.
+
+## Phase C diagnostics: the excess breakdown on E1, and the one-record toy E1-r1 (registered 2026-11-29, before any of their numbers)
+
+Owner approval 2026-11-29: "Yes, register them", in answer to "Register the single-record E1 arms
+and the excess breakdown?". Development use (E1 and a one-record restriction of it; neither is
+held out).
+
+Facts used (from the toy definitions, computed on the Mac CPU; no GPU result): the E1 oracle has
+three records (z = -0.5, 0.3, 1.0; x = 0.08, 0.18, 0.37, sigma_eta = 0.12) and the normalizer-v3
+residual group of order 4 on x (x -> +-x + {0, 1/2}), which does not act on z. For one record r
+the lattice block of the exact velocity is `v*_z = z_r + s(t) (z_t - t z_r)`: linear in z_t, free
+of eta, and equal to the Rao-Blackwell target's lattice block. With three records, `v*_z` mixes
+the three by the record posterior given (z_t, eta_t), which is sharp except near the record
+boundaries, so `v*_z` has its structure there.
+
+### B. Breakdown of the excess on the saved E1 fields
+
+`phase_c/paired_cfm_loss.py` gains opt-in `--breakdown` (without it the output is unchanged) and
+`--records` (section C). Run on tcm-pc10 (the host of the paired run): E1, the two saved fields,
+the same 2000 batches of 256 and seed 20261129. Reported per block (lattice, torus) and per time
+bin (ten bins of width 0.1): each field's excess `E||v - v*||_W^2`, the signal `E||v*||_W^2`, the
+sampled target's noise `E||U - v*||_W^2`, and the Rao-Blackwell target's residual noise
+`E||T - v*||_W^2` (a third objective call with `cfm_target="rao-blackwell-v1"` on the same draws,
+states checked equal).
+
+Predictions. (B1) The totals reproduce the paired run bit for bit (as floats); if not, B2 and B3
+wait until the difference is explained. (B2) At least half of the sampled field's excess lies at
+t >= 0.6; falsified below one half. (B3) At t >= 0.8 the Rao-Blackwell target's residual noise is
+at most 20 % of the sampled target's (both blocks together): the premise that R removes most
+late-time noise; falsified above 50 %, partial between.
+
+### C. The one-record toy E1-r1: does the plateau survive when the conditioning fixes the record?
+
+The runner (`phase_bc/c4_e1_lattice_gain.py`) and the paired script gain opt-in `--records 1`:
+E1 restricted to its record 1 (z = 0.3, x = 9/50) at weight 1, with the same cover, kernels,
+residual group and A-F10L protocol; the oracle is the restricted toy's layout-gauge oracle, so
+z-TV is measured against the one-record target. Arms on tcm-pc10, seed 0, fields saved: (C-s) the
+sampled target, (C-o) the oracle target. Then the paired evaluation with `--breakdown` on the two
+E1-r1 fields (2000 x 256, seed 20261129), started only after both arms exit 0.
+
+Why it matters: in MP-20 CSP the conditioning usually fixes the record (to be counted from the
+compiled store), unlike E1's three records on one scaffold.
+
+Reasoning. On E1 the Rao-Blackwell arm removed the lattice block's continuous noise exactly, yet
+its lattice error at t = 0.9 stayed at 0.107 (sampled 0.1115): the continuous noise is not what
+stops the lattice fit. What R leaves is the record ambiguity, which is concentrated where `v*_z`
+has its structure. E1-r1 has no record ambiguity, and its `v*_z` is linear.
+
+Decision. (A) "the plateau needs record ambiguity": z-TV(C-s) <= 2 x z-TV(C-o). (B) "the target
+noise acts globally" (through the shared trunk or Adam's normalization, say): z-TV(C-s) >= 5 x
+z-TV(C-o). Partial between. **Prediction: (A).** Validity: C-o must reach the floor (z-TV at most
+twice the restricted oracle control's); otherwise the comparison is void. Secondary, expected
+under (A): the sampled field's lattice `rho_v(0.9)` <= 0.02, and its torus `rho_v(0.9)` >= 0.3,
+because the record's four residual images still overlap (0.18 and 0.32 are 1.2 sigma_eta apart);
+from the paired breakdown, the normalized excess `E||v - v*||^2 / E||v*||^2` per block beside
+E1's. This reverses the informal prediction in the message that proposed these arms ("the
+sampled arm still plateaus"), made before working through R's lattice errors; the registered
+prediction is the one above.
+
+Implications. Under (A), MP-20 CSP lattices are not limited by this effect, and the candidate is
+the coordinate block's residual-action ambiguity: the exact posterior over residual actions, a
+closed-form target equal to the oracle for one record, is the remedy to build and test next.
+Under (B), every block is affected, and the remedies are a full posterior-marginal target or an
+optimizer change.
+
+Plan and cost (tcm-pc10, 12 CPUs, about 2 GB of GPU memory per job): queue 1 runs the breakdown
+(about 11 min), then C-o (about 25 min of training and 1 h of diagnostics); queue 2 runs C-s
+(about 1-1.5 h of training and 1 h of diagnostics); each job checks a STOP file and the free GPU
+memory and starts only after the previous job of its queue exits 0. The E1-r1 paired evaluation
+(about 11 min) starts after both arms exit 0. Code: a fresh folder, fingerprinted at launch.
+
+Launch record (sections B and C). Code folder `~/crystalatlas-phasec3-20261129` (269 files:
+the Phase C rerun folder's 267 plus `tests/test_toy_restriction.py` and
+`tests/test_paired_cfm_breakdown.py`; fingerprint `8dce48cd3e10fe8b`, equal on the Mac and the
+host; the rerun folder is untouched at `853415625642...`). Changed files against the rerun
+folder: `flow_oracle_learned.py` (`F10Toy.restricted`), the runner and the paired script (the
+opt-in `--records` and `--breakdown`), `phase_c_report.py` (the B and C rules) and its test.
+Tests: on the Mac 42 passed, 1 skipped (CUDA), among them the exact identity that the E1 and E2
+oracles are the posterior mixtures of their one-record oracles (log density and velocity to
+1e-10) and that the options move no existing statistic bit for bit; on tcm-pc10, 19 passed.
+05:37 UTC on 2026-11-29, tcm-pc10 idle (load 0.5, 15 855 MiB free): queue 1 (the breakdown, then
+C-o) and queue 2 (C-s) started; the E1-r1 paired evaluation is launched by a waiter only after
+both arms report exit 0 with no STOP file (`touch ~/crystalatlas-phasec3-20261129/STOP` stops
+everything before its next job).
+
+Count promised in section C (2026-11-29, from the compile receipt
+`research_full_2026-11-26/compile/mp20-full-v7-compilation.json`, no new computation on the
+data): the discrete scaffold key is the composition, nu, the setting and the sorted (Wyckoff
+label, species) orbits, without coordinates (`dataset_identity._scaffold_payloads`), which is what
+the geometry field is conditioned on. The scaffold split groups the 44 023 compiled records into
+4 319 + 34 557 + 4 319 = 43 195 scaffolds, so the groups hold 828 records beyond their first:
+at most 1 656 records (3.8 %) share a scaffold with another record, and at least 96.2 % have a
+scaffold of their own. In MP-20 the conditioning fixes the record almost always, which is the
+case E1-r1 models.
+
+## Full MP-20 training, two cover-factorization arms (registered 2026-11-29, before any training)
+
+Owner approval 2026-11-29: "Yes, approve it", in answer to "Approve the full MP-20 plan, one arm
+per GPU?" (plan `research_full_2026-11-26/FULL_TRAINING_PLAN.md`). Training use of the full store
+was approved on 2026-11-26; the test-split CSP evaluation is asked again before it runs.
+
+Data. Store `~/crystalatlas-mp20full-20261127/mp20-full-v7-store`, fingerprints from its own
+manifests (equal to the compile receipt): source `d2b4e876...`, build `c99f546b...`, storage
+`f4e7d023...`, crystallography receipt `6ec73dcc...` (file
+`artifacts/verification/crystallography-receipt.json`, sha256 `12bb3879...`). Split `upstream-v1`
+verbatim: train 26 449, validation 8 771, test 8 803 of the benchmark's 9 046.
+
+Configuration (both arms; `scripts/train_research_v7.py`): profile `research-medium`, domain v7,
+`--options band-limited-time` (D1), batch 64 with mixed batching (D3), learning rate 2e-4 for
+every factor as in run 2 (D3: "unchanged"), EMA 0.999 with `--select-best` on the validation
+partition (as in run 2), `--epochs 30,40,120` (geometry: 120 epochs = about 49 600 steps, D6;
+composition and cover: enough epochs to pass the validation minimum, then the best evaluated
+epoch is restored), `--eval-every 2,2,10`, `--validation-draws 4` (run 2's), D5's speed options
+(`--composition-batching fused-v1 --cover-batching fused-v1 --geometry-path-batching
+batched-v1`), `--geometry-workspace-bytes 8000000000` (D7), seed 20261030, `--cpu-threads 2`,
+`--skip-csp` (CSP is evaluated afterwards, sharded). Arms (D4): **N** `nu-first-v1` (the default
+factorization) on tcm-pc38, **G** `group-first-v1` (`--options band-limited-time,group-first`) on
+tcm-pc10. Cost: about 12.5 h each (geometry about 9.4 h at 94 records/s, plus evaluations). The
+trainer checkpoints only at phase ends, so a host reboot during the geometry phase costs that
+phase.
+
+Measurements and predictions, fixed now.
+- D4, primary: the paired difference in CSP match@20 (`top-classes-v1`, 20 candidates, test,
+  denominator 9 046, StructureMatcher stol 0.5, ltol 0.3, angle_tol 10), G minus N, exact
+  two-sided McNemar test by record. Prediction (from Phase B's +0.31 nats at 1.92 SE): no
+  significant difference (p > 0.05). Decision: the default becomes group-first only if G's
+  match@20 is higher with p < 0.05. Secondary: the selected validation cover NLL per record,
+  predicted lower for G by 0 to 0.5 nats.
+- Calibration of my expectations (not gates), for the arm with the higher match@20: match@20
+  (`top-classes-v1`) 0.55, 80 % interval 0.40-0.70; match@1 (`iid-v1`, first candidate) 0.35,
+  80 % interval 0.22-0.48.
+- Descriptive: per phase, the validation curves and the selected epoch (raw or EMA).
+
+Launch record (full MP-20 training). Code folder `~/crystalatlas-mp20train-20261129` (270 files:
+the section B/C folder's 269 plus the crystallography receipt; fingerprint `9f21aa292aaf5684`,
+equal on the Mac and the host). Smoke test 05:48-05:55 UTC on tcm-pc10 (`train_arm.sh G smoke`:
+the registered command with `--epochs 1,1,1 --eval-every 1 --max-records 64`): exit 0; the store
+opened under the registered fingerprints, all three phases trained one step and evaluated both
+weights, and the checkpoints and selection files were written (numbers not read). Launch rules:
+arm G starts on tcm-pc10 once Phase C's queue 1 has started its oracle arm (so the full run's GPU
+memory cannot make that arm's free-memory guard refuse); arm N starts on tcm-pc38 once the pc38
+rerun has reported exit 0. Each arm refuses on `~/crystalatlas-mp20train-20261129/STOP` or under
+10 000 MiB of free GPU memory.
+
+## Result: the cross-host training check (read 2026-11-29)
+
+The pc38 rerun of the sampled control, seed 0 (03:38-05:58 UTC, exit 0) reproduces the Phase C
+control on tcm-pc10 (itself bit-identical to A-F10L seed 0) bit for bit in everything computed
+from the trained field: z-TV 0.09468187547322345, both moment errors and the last-1000-step mean
+loss are equal as floats, and so are the 30 logged losses. The CPU float64 post-processing
+differs at no more than 2.2e-15 relative (the per-time errors, the step-count diagnostics, and
+the oracle-only control, which reads no trained weight): the two hosts' CPUs round differently.
+**Training is bit-identical on the two hosts**, so results from both may be compared directly.
+
+## Result: section B, the excess breakdown on E1 (run and read 2026-11-29)
+
+tcm-pc10, 05:37-06:01 UTC (1444 s), output `phase_c/results/paired_E1_breakdown.json` (sha256
+`765024da...`), read mechanically by `phase_c_report.py`. **B1 holds**: every total equals the
+paired run's as floats. **B2 holds**: 84.4 % of the sampled field's excess lies at t >= 0.6
+(registered: at least half). **B3 holds**: at t >= 0.8 the Rao-Blackwell target keeps 7.6 % of
+the sampled target's noise (registered: at most 20 %).
+
+| per draw, production metric | lattice | torus | total |
+|---|---|---|---|
+| signal `E||v*||^2` | 0.473 | 0.024 | 0.497 |
+| sampled-target noise `E||U - v*||^2` | 0.916 | 8.547 | 9.463 |
+| Rao-Blackwell residual noise | 0.620 | 3.561 | 4.181 |
+| excess, oracle-trained | 1.8e-5 | 5.1e-6 | 2.3e-5 |
+| excess, sampled-trained | 0.0070 | 0.0187 | 0.0257 |
+
+Descriptive (not registered):
+- 73 % of the sampled field's excess is in the torus block, so the claim withdrawn this morning
+  as unmeasured turns out to hold. Its torus error is 41-78 % of the torus signal energy in every
+  bin from t = 0.4 on; its lattice error peaks at 11 % of the lattice signal in t in [0.8, 0.9).
+- The torus block carries 5 % of the signal and 90 % of the sampled target's noise: per-draw
+  signal-to-noise 0.0028, against the lattice's 0.52. The noise is flat in time (8.0-9.0 per
+  bin), while the torus signal sits at t in [0.5, 0.9).
+- The Rao-Blackwell target removes most late-time noise (it keeps 30 %, 13 % and 2 % in the last
+  three bins) but little early (45-67 % kept in bins 0-6, where the record and residual-action
+  ambiguity dominates); overall it keeps 44 % of the noise.
+- A caveat for transfer, as a hypothesis: E1's torus kernel (0.12) is four times production's
+  (0.03). Late in the path the window (1 - t) is then narrower than the kernel, which shrinks the
+  torus signal, so production's torus signal-to-noise is probably much higher, and E1's torus
+  block is a stress case rather than a model of MP-20's coordinates.
+Launched 2026-11-29: arm N on tcm-pc38 at 06:00:14 UTC (15 894 MiB free, after the pc38 rerun
+reported exit 0) and arm G on tcm-pc10 at 06:02:51 UTC (13 070 MiB free, 98 s after Phase C's
+oracle arm started), both on code `9f21aa292aaf5684`. Expected end about 18:30-19:00 UTC.
+
+Restart (2026-11-29, 06:47 UTC), configuration unchanged. Both arms were still in the training
+view's per-record re-audit, which measured 0.598 s per record on tcm-pc10 (200 records; 44 023
+records, so about 7.3 h before the first step, with both GPUs idle). A profile put two thirds of
+it in `lattice._validated_rotations`: a pairwise closure check with one `np.allclose` per
+candidate, which depends only on the space-group setting and ran twice per record. It is now
+vectorized with the same predicate, keeping every matrix operation, the order of checks and
+every refusal; `tests/test_lattice_rotation_validation.py` keeps the old loop as the reference
+and checks the returned tuple bit for bit and every refusal on all 32 point-group classes in
+integer, basis-changed and Cartesian forms (5 passed; the lattice, geometry and chart suites, 44
+passed). Measured on the same records and host: 0.191 s per record, about 2.3 h for the store.
+Because the check only passes or raises and returns the same tuple, the training is unchanged.
+The first launch (folder `~/crystalatlas-mp20train-20261129`, code `9f21aa29...`) was stopped
+at 06:47 (exit 143) and is kept as the record; the arms run in `~/crystalatlas-mp20train2-20261129`
+(271 files: plus the new test and the changed `lattice.py`; fingerprint `f59381b128d20e0e`, equal
+on the Mac and the host): N on tcm-pc38 from 06:47:39 (15 882 MiB free), G on tcm-pc10 from
+06:47:40 (12 362 MiB free). Expected end about 21:30-22:30 UTC.
+
+Failure and relaunch (2026-11-29). Both restarted arms stopped during the re-audit (G at 07:57,
+N at 08:30, exit 1) with `OSError: [Errno 24] Too many open files`, raised as `DomainError: cannot
+map shard array ...`: the full store memory-maps 43 shards x 29 arrays, 1 247 descriptors in
+all, and both hosts' soft open-file limit is 1 024 (hard limit 1 048 576). The first launch
+would have stopped the same way; the smoke test's 64 records per partition mapped too few
+shards to show it, and the `lattice.py` change does not touch the store. Pre-flight under
+`ulimit -Sn 65536` on tcm-pc10: all 43 shards and 1 247 arrays mapped (1 251 open descriptors),
+the first and last of the 44 023 records read, 58 s. `train_arm.sh` now raises the soft limit
+before starting Python (the code and its fingerprint `f59381b128d20e0e` are unchanged); the
+failed attempts' empty output folders were removed and their logs kept as `logs/arm-*-emfile.*`.
+Relaunched with the registered configuration: N on tcm-pc38 at 08:34:13 (15 882 MiB free), G on
+tcm-pc10 at 08:34:15 (13 753 MiB free), both with a 65 536 soft limit. Expected end about
+00:00-01:00 UTC on 2026-11-30. The CSP evaluation launchers need the same limit.
+
+## Result: section C, the one-record toy E1-r1 (run and read 2026-11-29)
+
+tcm-pc10, code `8dce48cd3e10fe8b`. C-o (oracle target): 06:01-07:35 UTC, exit 0; C-s (sampled
+target): 05:37-09:05 UTC, exit 0. Outputs `phase_c/results/e1r1/` (sha256 `002cdb6d...` and
+`58bbbae9...`), read mechanically by `phase_c_report.py`. A recomputation of the oracle field's
+z-TV and per-time errors from its saved weights reproduced the runner's values as floats.
+
+| E1-r1, seed 0 | sampled (C-s) | oracle (C-o) | restricted oracle control |
+|---|---|---|---|
+| z-TV | 0.0016587726797364366 | 0.0034731265873298722 | 0.0036257144779548722 |
+| lattice `rho_v(0.9)` | 0.00065 | 7e-6 | |
+| torus `rho_v(0.9)` | 0.020 | 2e-5 | |
+| A-F10L verdict | passed | passed | |
+
+Validity: C-o is at its floor (0.96 times the control). r = z-TV(C-s) / z-TV(C-o) = 0.478.
+**Reading (A), as predicted: the plateau needs record ambiguity.** With the record fixed, the
+production sampled objective reaches the Monte Carlo floor on E1-r1; both arms sit at it, so
+r < 1 is floor noise. On E1 the same objective plateaus at 0.0947.
+
+Secondary expectations under (A): the sampled field's lattice `rho_v(0.9)` <= 0.02 holds
+(0.00065; E1's sampled field 0.1115). The torus expectation (`rho_v(0.9)` >= 0.3, from the
+record's overlapping residual images) **fails**: 0.020 (E1's sampled field 0.69). The overlap of
+the four images (0.18 and 0.32 are 1.2 sigma_eta apart) does not stop the torus fit, so E1's
+torus failure also comes from the record ambiguity. Per-time torus errors of the sampled field:
+0.014, 0.74, 0.014, 0.0068, 0.020, 0.055, 0.80 at t = 0.1, 0.3, 0.5, 0.7, 0.9, 0.95, 0.99; the
+large values sit where the torus signal is nearly zero (the oracle field's are 0.0012 and 0.0024
+at t = 0.3 and 0.99).
+
+Implications. MP-20 CSP training is not limited by this effect for the at least 96.2 % of records
+whose scaffold no other record shares: on this toy the sampled target fits both blocks when the
+record is fixed, so the posterior-over-residual-actions target proposed under (A) is not needed
+there, and the case for the D2 Rao-Blackwell A/B on MP-20 is weaker. The E1 plateau is a
+shared-scaffold (polymorph-like) effect: at most 3.8 % of MP-20's records, and DNG, where the
+conditioning does not fix the record. Not yet tested: the production kernel widths (E1-r1 uses
+sigma_eta = 0.12 and sigma_z = 0.2; MP-20 uses 0.03 and 0.05), and seeds beyond 0. The paired
+breakdown on the two E1-r1 fields started at 09:10:25 UTC (descriptive).
+
+## Phase C section D: E1-r1 at seeds 1-2, and at the production lattice width (registered 2026-11-29, before any of its numbers)
+
+Owner approval 2026-11-29: "Yes, register them", in answer to "Register the single-record toy at
+MP-20 kernel widths, plus seeds 1 and 2?". Development use.
+
+What can be measured (checked on the Mac CPU before registering). The certified Fourier oracle
+builds E1-r1 at sigma_eta = 0.12 and 0.11 and refuses 0.10 and below (certified relative error
+2.8e-9 at 0.10 against its limit 1e-9; at MP-20's 0.03 it would need more than 64 modes): between
+the residual images the torus density falls to about exp(-0.125 / sigma_eta^2), which no Fourier
+series certifies in relative terms. **MP-20's torus width (0.03) is therefore outside this
+harness**; it needs a real-space (image-sum) oracle, which is also the per-record exact target
+discussed for shared scaffolds, and is not registered here. The lattice block is closed-form, so
+MP-20's lattice width (sigma_z = 0.05) is measurable.
+
+Options (opt-in; default outputs unchanged). Runner: `--sigma-z`, `--sigma-eta` (override the
+toy's kernel widths after the record restriction, recorded as `kernel_override`),
+`--z-tv-bin-sigmas W` (adds the z-TV of the learned field and of the oracle control with bins of
+width W sigma_z; the protocol's 0.25 is 1.25 sigma_z at E1's 0.2, so W = 1.25 reproduces it
+there), `--skip-diagnostics` (omits the float64 step-count, spectrum and stiffness diagnostics,
+which these questions do not use). All runs: E1 record 1, the A-F10L subject and budget,
+`dyadic-v1`, fields saved.
+
+D1, seeds. The sampled arm at seeds 1 and 2 (sigma_z 0.2, sigma_eta 0.12). With r_s = z-TV(seed s)
+/ z-TV(the restricted oracle control, 0.0036257144779548722, which does not depend on the seed):
+(A) when r_s <= 2 on both seeds, (B) when r_s >= 5 on either, partial otherwise. **Prediction:
+(A)**, as seed 0 (r = 0.46 against the control).
+
+D2, production lattice width. sigma_z = 0.05, sigma_eta = 0.12, seed 0, oracle and sampled arms,
+`--z-tv-bin-sigmas 1.25`. Validity: the oracle arm's scaled z-TV at most twice the oracle
+control's; if not, the subject cannot represent production-width lattice velocities (the
+one-record slope `s(t)` reaches about -1/(2 sigma_z) = -10 near t = 1 - sigma_z, beyond the
+truncated-v1 head's 4/3 entry bound), which is then the finding. With r = scaled z-TV(sampled) /
+scaled z-TV(oracle arm): (A) "the sampled target fits a fixed record at the production lattice
+width" when r <= 2, (B) when r >= 5, partial between. **Prediction: (A)**, with validity
+uncertain: the one-record mechanism does not depend on the kernel width, but the head bound may
+make both arms fail together. Secondary: per-time lattice and torus `rho_v`.
+
+Plan (each job checks a STOP file and at least 6000 MiB of free GPU memory, and starts only after
+the previous job of its queue exits 0): queue D2 on tcm-pc10 (oracle arm, about 0.5 h, then the
+sampled arm, about 2.5 h); queue D1 on tcm-pc38 (seed 1, then seed 2, about 2.5 h each). Both share
+their host with the full MP-20 arm, which has priority (the toy jobs are CPU-bound and use about
+1.5 GB). Code: a fresh folder, fingerprinted at launch.
+
+E1-r1 paired breakdown (descriptive, tcm-pc10 09:10-09:19 UTC, `phase_c/results/e1r1/paired_E1r1.json`,
+sha256 `fb45b0a4...`; recomputed loss consistent to 2.9e-7). With the record fixed the sampled
+field's excess falls to 2.80e-3 (lattice 6.0e-4, torus 2.2e-3), or 3.1e-3 of the signal energy,
+against 5.2e-2 on E1 (17 times smaller); the oracle-trained field's is 6.8e-6 of it. D (oracle
+minus sampled) = -0.00256 +- 0.00041 (z -6.2) with both cross terms at zero (z 0.19 and -0.57):
+the sampled field is still measurably farther from v*, but by a tenth of E1's gap, and its
+generated distribution is at the floor. A confound to keep in view: fixing the record also
+raises the torus signal six-fold (0.152 against E1's 0.024, per draw) at the same noise (8.3
+against 8.5), because the average over records is what shrinks v* on E1; this toy cannot
+separate "ambiguity" from "the smaller signal it causes".
+
+Launch record (section D). Code folder `~/crystalatlas-phasec4-20261129` (272 files, fingerprint
+`bd13c4a65845f6f6`, equal on the Mac and the host; against the E1-r1 folder: the runner and report
+options, the vectorized `lattice.py`, two new tests and the unused crystallography receipt).
+Tests: 24 passed on the Mac, among them the scaled z-TV equal to the protocol's z-TV bit for bit
+at E1's width; the runner's CPU self-test with every new option passed. Queue scripts on the
+shared home. Queue D2 on tcm-pc10 from 09:21:48 UTC (15 681 MiB free) and queue D1 on tcm-pc38
+from 09:21:49 UTC (15 708 MiB free), each beside its host's full MP-20 arm.
+
+Section D2, first arm (read 2026-11-29). The oracle arm at sigma_z 0.05, sigma_eta 0.12 (tcm-pc10,
+09:21-09:52 UTC, exit 0; `phase_c/results/section_d/E1r1z05_baseline_dyadic-v1_oracle_seed0.json`)
+**is valid**: scaled z-TV 0.0018558485281676973 against the oracle control's 0.0036257144779548722
+(0.51 times; registered: at most 2). Its lattice errors are 3e-6 to 1e-4 at every time, so the
+subject represents the production-width one-record velocity, whose slope reaches about -10,
+beyond the truncated-v1 head's 4/3 entry bound: the head bound does not bind here. A check of the
+statistic itself: the control's scaled z-TV equals the original width's control as floats. For
+one record the exact flow is z_1 = z_r + sigma_z z_0, so in bins scaled by sigma_z the control's
+histogram is the same at either width, which is what a correct scaling must give. The sampled arm
+started at 09:52:00 UTC; the registered decision waits for it.
+
+## Result: section D2, E1-r1 at the production lattice width (run and read 2026-11-29)
+
+tcm-pc10, code `bd13c4a65845f6f6`; oracle arm 09:21-09:52 UTC, sampled arm 09:52-10:48 UTC, both exit
+0. Outputs `phase_c/results/section_d/` (sha256 `884f70bb...` oracle, `d1100c68...` sampled), read
+mechanically by `phase_c_report.py`.
+
+| sigma_z 0.05, sigma_eta 0.12, seed 0 | sampled | oracle | oracle control |
+|---|---|---|---|
+| scaled z-TV (bins of 1.25 sigma_z) | 0.009154847451496001 | 0.0018558485281676973 | 0.0036257144779548722 |
+| lattice `rho_v` at t = 0.9 / 0.95 / 0.99 | 8.9e-4 / 4.1e-3 / 1.3e-2 | 3.1e-5 / 5.1e-5 / 9.9e-5 | |
+| torus `rho_v(0.9)` | 0.019 | 2.3e-5 | |
+
+Valid (the oracle arm at 0.51 times the control). r = 4.93: **partial**, between (A) (r <= 2)
+and (B) (r >= 5). The prediction (A) does not hold; (B) is not reached. Against the control
+rather than the oracle arm, the sampled field sits at 2.52 times the floor.
+
+## Section D1, seed 1 (read 2026-11-29), and what it does to the readings of C and D2
+
+The sampled E1-r1 arm at seed 1, E1's widths (tcm-pc38, 09:21-10:47 UTC, exit 0, sha256 of the
+JSON in `section_d/`): z-TV 0.008643002101488356, r_1 = 2.38 against the restricted oracle
+control. **D1's prediction (A) on both seeds has failed already**, whatever seed 2 shows (the
+reading is "partial" unless seed 2 reaches r >= 5, which makes it (B)).
+
+So far, for the sampled target with one record: 0.46 (seed 0), 2.38 (seed 1) and 2.52 (seed 0 at
+the production lattice width) times the oracle control's floor, against 26 times on E1 (0.0947).
+Two consequences, stated plainly:
+- Section C's reading (A) stands as registered for seed 0, but its summary "with the record
+  fixed, the production sampled objective reaches the floor" was too strong: seed 0 sits at the
+  low end. Fixing the record removes most of E1's gap, about nine tenths of it in z-TV, not all.
+- D2's residual (2.52) is the size of seed 1's at E1's width (2.38): there is no evidence yet
+  that the narrower lattice kernel itself makes the fit worse. The width question needs the
+  seed spread at both widths before any width effect can be read.
+Not yet known: the spread of the floor itself. The control is one set of 32 768 draws, and two
+fields trained on the exact target scored 0.0035 and 0.0019 (scaled), below it. Seed 2 of D1
+finishes around 12:00-12:30 UTC.
+
+## Measurement: the cost of the training script's evaluation passes on the full store (2026-11-29)
+
+Not a registered experiment: a speed measurement (`research_full_2026-11-26/eval_cost.py`, tcm-pc10,
+11:52-11:59 UTC, beside arm G, random weights). The bucket sampler that every evaluation uses
+never crosses a topology fibre (atom count, setting, Wyckoff rows, species slots, period basis):
+train has 26 449 records in 7 275 fibres (4 450 of one record), so 7 354 batches at 64 against
+414 mixed; validation has 8 771 records in 3 480 fibres (2 397 singletons), 3 496 batches against
+138. Timed on the first 600 validation records (re-audited as in training): composition 28.2 s
+bucket (439 batches, 64 ms each) against 0.2 s mixed; cover 28.1 s against 1.0 s; geometry 32.9 s
+against 3.3 s. Projected over the registered schedule (`--eval-every 2,2,10`, both weights, 4
+geometry draws, four phase-end evaluations of train and validation): about 13.8 h of evaluation
+per arm with bucket batches, about 1.75 h with mixed batches, beside about 11 h of training.
+The plan's time estimate counted training epochs only; this is the main reason the arms would
+end around noon on 2026-11-30, not overnight.
+
+Remedy (opt-in, tested): `scripts/train_research_v7.py --evaluation-batching mixed`.
+`tests/test_evaluation_batching.py`: the exact composition and cover NLLs agree with the bucket
+path to 1e-12; the CFM regression, whose draws are per record, is deterministic for a given
+batching and is another draw of the same Monte Carlo estimate; the default stays the bucket path
+bit for bit; the option enters the scientific manifest only when it is not the default.
+
+Amendment to the full-run registration (2026-11-29, before the restart). Owner approval: "Yes,
+restart them", in answer to "Restart both full arms with mixed-batch evaluation?". Both arms
+restart with `--evaluation-batching mixed`; everything else in the registered configuration is
+unchanged. Consequences, fixed now: training (batches, draws, optimizer) is untouched; the
+composition and cover selections use the same validation NLLs to rounding; the geometry
+selection compares epochs on another draw of the same 4-draw Monte Carlo estimate, so it may
+pick a different epoch only where candidates are within that estimate's noise. The D4
+measurements and predictions are unchanged. The stopped attempt (code `f59381b1...`, folder
+`~/crystalatlas-mp20train2-20261129`) is kept as the record.
+Restart record (2026-11-29). The bucket-evaluation attempt was stopped at 12:09 UTC (both exit 143;
+G had finished its re-audit and was in its baseline evaluation, N was still in its re-audit).
+Code folder `~/crystalatlas-mp20train3-20261129` (273 files; fingerprint `e38f1006ce51ff2a`, equal on
+the Mac and the host; against the stopped attempt: the trainer's `--evaluation-batching`, the
+unused section D tooling and two tests). Smoke test on tcm-pc10, 12:09-12:13 UTC
+(`train_arm.sh G smoke`, 64 records per partition): exit 0, every file written, and the manifest
+records `evaluation_batching: mixed` under model selection. Launched: N on tcm-pc38 at 12:13:44
+UTC (15 882 MiB free), G on tcm-pc10 at 12:13:46 UTC (15 855 MiB free), both with a 65 536 soft
+open-file limit and `--evaluation-batching mixed` on the command line. Expected end about
+03:00-04:30 UTC on 2026-11-30 (re-audit 2.3 h on pc10 and about 3.5 h on pc38, training about
+11 h, evaluation about 1.75 h).
+
+## Result: section D1, the sampled E1-r1 arm at seeds 1 and 2 (read 2026-11-29)
+
+tcm-pc38, code `bd13c4a65845f6f6`; seed 1 09:21-10:47 UTC, seed 2 10:47-12:12 UTC, both exit 0;
+`phase_c/results/section_d/` (sha256 `3a1b0a1e...` seed 1, `dfcdcf48...` seed 2), read mechanically.
+Ratios to the restricted oracle control (0.0036257144779548722 in both runs, as expected of a
+seed-independent control): **r_1 = 2.38, r_2 = 1.41: partial** (registered: (A) needs r <= 2 on
+both seeds, (B) r >= 5 on either). Per-time errors at t = 0.9: lattice 7e-4 and 1.4e-3, torus 0.016
+and 0.053.
+
+All one-record sampled runs together, in multiples of the oracle control's floor: 0.46, 2.38 and
+1.41 at E1's widths (seeds 0-2), 2.52 at the production lattice width (seed 0), against 26 on E1.
+Reading: fixing the record removes most of E1's plateau but not all of it; a residual of up to
+about 2.5 times the floor remains and varies with the seed. The production lattice width's 2.52
+lies just above the three-seed range at E1's width (0.46-2.38), so a width effect is neither shown
+nor excluded by one seed; settling it needs more seeds at the production width.
+
+## Measurement: the cost of the CSP benchmark as planned (2026-11-29)
+
+Not a registered experiment. Per-case stage seconds recorded by the run-2 CSP evaluations
+(research-medium, trained, `mixed-v1` sampler, 50 cases per track, files in `r3/` on the shared
+home): primitive-count track: MAP likelihood 66.1 s (68 %), sampling 24.7 s (26 %), consensus
+5.1 s (5 %), matching 0.7 s; reduced-formula: MAP 47.9 s (69 %), sampling 18.9 s (27 %), consensus
+2.0 s, matching 0.4 s. At about 166 s per test record for both tracks, the planned benchmark
+(8 803 records, two cover protocols, two tracks, 20 attempts) is about 400 GPU-hours, four days of
+both GPUs. Neither MAP nor consensus is a registered benchmark metric (D4 and the calibration use
+match@20 of `top-classes-v1` and the first attempt of `iid-v1`).
+
+Remedy 1 (opt-in, tested): `evaluate_csp_research_v7.py --skip-map --skip-consensus`. In
+`csp_evaluation_v7`, `select_consensus` joins `select_map`; a skipped rule's entry carries
+`"skipped": True` (on request errors too), the summary reports `match_<rule>` and `mean_rms_<rule>`
+as `None` with `skipped_rules`, refuses a track whose cases disagree, and the protocol records
+`skipped_rules` only when there are any; a resumed case must have the same skips.
+`tests/test_csp_evaluation_v7.py`: a skipped consensus changes only its entry and its seconds;
+skipping changes no other summary entry; 17 CSP and shard tests pass. Even so, sampling alone is
+about 22 s per case and track, about 108 h of both GPUs for the four configurations: the sampling
+stage itself is the next target (profile under way).
+
+CSP profile with a trained model (2026-11-29; run 2 on its pilot store, 8 validation cases x 2
+tracks, `top-classes-v1`, `mixed-v1`, MAP and consensus skipped, under cProfile on tcm-pc38 beside
+arm N; folder `~/crystalatlas-csp-20261129`, code `85015e9f...`; the smoke checkpoint was
+abandoned as a proxy because its untrained selector sends the class search to its budget).
+Of 1 305 s in `evaluate_csp`, the exact top-K class search took 1 068 s (82 %), the sampling
+225 s (ODE solve 167 s, about 10 s per case) and matching under 1 s per case. Within the class
+search: `coset_row_actions` 755 s (cached per setting already: a one-time cost per process for
+every setting the search visits, which is why the first case's search took 350 s), the
+primitive-count track's acceptance test `generic_hidden_translation_index` 193 s (1 768 calls,
+109 ms each, about 220 per case, each an exact decode), the best-first enumeration 103 s, the
+exact class masses 38 s.
+
+Remedy 2 (exact, tested): `generic_hidden_translation_index` is memoized by the species pattern
+(setting, multiplier, orbit sequence with species replaced by first-appearance rank, catalogue
+fingerprint, attempts): the index is invariant under any bijection of the species labels, and the
+generic parameters depend only on row slots, so the tables of one prototype are decoded once
+across compositions. `tests/test_hidden_translation_cache.py`: the invariance on index-2 and
+index-1 tables, a relabelled table answered without decoding, the key's parts, failures never
+cached; the cover search, sampling and CSP protocol suites pass (60 tests).
+
+Clean CSP timings (2026-11-29, 15:00-15:12 UTC, tcm-pc38 beside arm N's re-audit, two jobs at once,
+no profiler; run 2 on its pilot store, 8 validation cases x 2 tracks, `mixed-v1`, MAP and
+consensus skipped, code before the pattern cache): `top-classes-v1` median per case: class search
+16.5 s (reduced-formula; 120 s on the first case, the per-setting warm-up) and 11.9 s
+(primitive-count), sampling 10.2 s and 8.4 s, matching 0.2-0.3 s; `iid-v1`: sampling 11-12 s per
+case on either track. So, with MAP and consensus skipped, one test record costs about 70 s over
+the registered four configurations (two cover protocols, two tracks, 20 attempts): about 170
+process-hours for the 8 803 test records, about 24 h if seven shard processes run at once (four on
+tcm-pc10, three on tcm-pc38) and scale, which is not yet measured. Options that change the
+registered protocol (owner decisions): `iid-v1` at one candidate, since match@1 reads only the
+first (about 1 s instead of 23 s per record), or a fixed random subset of the test records.
+
+Amendment to the full-run registration: the CSP test evaluation (2026-11-29, before any of it ran).
+Owner decision: "D4 track first", in answer to "Which scope for the test-set CSP evaluation?",
+which is also the go-ahead for the test-split evaluation that the registration deferred. Stage 1
+(D4): both arms' `after-geometry` checkpoints on the test partition, the primitive-count track
+only (the literature's setting: the atom count is given), `top-classes-v1`, 20 candidates,
+`mixed-v1`, `--skip-map --skip-consensus`, `--save-structures`, sharded over both GPUs. D4 primary
+(unchanged otherwise): match@20 under pymatgen's StructureMatcher (stol 0.5, ltol 0.3, angle_tol
+10) against the benchmark's own structures, denominator 9 046 (the 243 rejected rows are misses),
+G minus N by exact two-sided McNemar test paired by record; the default becomes group-first only
+if G is higher with p < 0.05; prediction: no significant difference. Stage 2, after stage 1:
+the arm with the higher match@20 on the reduced-formula track (`top-classes-v1`) and on both
+tracks under `iid-v1` (match@1 from the first candidate), for the calibration entries as
+registered. Neither MAP nor consensus is a registered metric; both are skipped and reported as
+skipped. The evaluation starts only after both arms have finished training with exit 0.
+
+Stage 1 launch preparation (2026-11-29). Evaluation code folder `~/crystalatlas-mp20eval-20261129`
+(274 files, fingerprint `a814735abcaa8dfb`, equal on the Mac and the host; against the training
+code: the CSP scripts' skips, the pattern cache and two tests; the model code is identical, so
+the arms' checkpoints load unchanged). Smoke tests on tcm-pc38, validation records only,
+15:23-15:33 UTC: (A) the full store with arm G's smoke checkpoint, primitive-count track,
+`iid-v1`, two shards with saved structures, then `merge_csp_shards_v7.py`: both shards and the
+merge exit 0, one merged result and one merged structures export. (B) run 2 on 8 pilot validation
+records, primitive-count track, `top-classes-v1`, with the pattern cache: **all 8 cases equal the
+pre-cache run's in every field but their seconds**, so the cache changes no result; its timing is
+confounded (the earlier run had warmed the per-setting caches on the reduced-formula track
+first, and B shared four cores with A and arm N) and is not read. Queues armed at 15:36 UTC on the
+shared home: shards 0-3 on tcm-pc10, 4-6 on tcm-pc38, seven of each arm's test partition. A queue
+starts nothing until its own host's arm has finished training (G on tcm-pc10, N on tcm-pc38),
+then runs its shard of each arm once that arm has finished with exit 0 (its host's arm first),
+skips an arm whose training failed, stops at its first failed job, and honours
+`~/crystalatlas-mp20eval-20261129/STOP`. Scoring with pymatgen waits for the owner's decision on
+installing it.
+
+pymatgen scoring environment (2026-11-29). Owner approval: "Yes, install it", in answer to "Install
+pymatgen into a new scoring venv (124 MB from PyPI)?". Created on tcm-pc10 from the system Python
+3.12.3: `~/crystalatlas-pymatgen-venv-20261129` (42 packages, 936 MB, `freeze.txt` inside),
+`pymatgen==2026.10.24` with pymatgen-core 2026.10.31, numpy 2.5.5, scipy 1.18.1, spglib 2.8.0,
+pandas 3.1.1, plus pytest 9.2.0 for the scorer's tests; the training venv is untouched, and the
+core package never imports pymatgen (the scorer is the isolated adapter). Checks: the scorer's
+tests pass in it (`tests/test_benchmark_pymatgen_v7.py`, 21 passed); the smoke export of stage 1's
+pipeline scored end to end (exit 0) against the benchmark's `val.csv`, recording
+`StructureMatcher(stol=0.5, ltol=0.3, angle_tol=10)` with the attempt first and every software
+version. The benchmark CSVs are those of the authenticated source manifest: `test.csv` sha256
+`dd605c75...` with 9 046 rows (stage 1's reference), `val.csv` `7b5f4085...` with 9 047 rows.
+
+## 2026-11-30: arm G killed; cluster folders moved under `<cluster-root>/`
+
+Arm G (group-first, tcm-pc10) was killed at 21:32 UTC on 2026-11-29 (exit 137, SIGKILL, no Python
+traceback) in its geometry phase: its last epoch file is geometry epoch 28 of 120 (21:27 UTC); the
+composition and cover phases had finished. The cause is not yet known (the kernel log of tcm-pc10
+needs host access). Arm N (tcm-pc38) was still training at 03:09 UTC (geometry epochs about 11
+min apart). The stage-1 queues on tcm-pc10 recorded "arm G failed in training; its shard is
+skipped", as designed, and wait for arm N; the queues on tcm-pc38 wait for arm N.
+
+Owner instruction (2026-11-30): "move and run everything inside this folder <project-dir>/
+always". Every new CrystalAtlas folder on the cluster now lives in
+`<cluster-root>/` (same NFS export as the home directory, so a move is a rename and
+changes no file). Moved at 03:15 UTC, unused by any job: the folders of Phase C and its reruns
+(`crystalatlas-phasec*`), the scaling, audit and CSP measurement folders, the two stopped training
+attempts (`crystalatlas-mp20train-*`, `crystalatlas-mp20train2-*`), and the pymatgen scoring venv
+with its install log; the code fingerprints of two moved folders were recomputed and agree. Not
+yet moved, because running or armed jobs use their absolute paths: `crystalatlas-mp20train3-20261129`
+(arm N), `crystalatlas-mp20full-20261127` (the store) and `crystalatlas-mp20eval-20261129` (the
+stage-1 queues). Earlier entries name folders by their old `~/` paths.
+
+Arm G's kill, diagnosed as far as an unprivileged account can (2026-11-30, 03:20 UTC). Not the
+kernel OOM killer (`/proc/vmstat` `oom_kill 0` since boot, 2 days 18 h), not a cgroup limit (the
+user cgroup's `memory.events`: `oom 0`, `oom_kill 0`), not `systemd-oomd` (it monitors only uid
+120's `user@120.service` on tcm-pc10 and no cgroup on tcm-pc38; arm N's session scope shows zero
+memory pressure), not a CPU-time or memory rlimit (all unlimited), not session teardown
+(`KillUserProcesses` is off, and the stage-1 queues started the same way survived). The kernel log
+is not readable without admin rights. `last` on tcm-pc10 records an interactive `<user>` login
+(pts/4, 128.232.136.66) from 21:31:41 to 22:07:09 UTC, 41 s before the kill at 21:32:22, and
+another from 22:53 to 00:15; none of this session's automated commands ran then. The shell history
+holds no kill command (it is saved only at a clean exit). Reading: an explicit SIGKILL, most likely
+from that interactive session. Arm G is not restarted until the owner says.
+
+The three remaining folders moved (2026-11-30): `crystalatlas-mp20eval-20261129` and
+`crystalatlas-mp20full-20261127` at 03:28 UTC, `crystalatlas-mp20train3-20261129` at 03:31:10 UTC (two
+seconds after arm N wrote epoch 104, so its next write went through the link), each into
+`<cluster-root>/` with a symbolic link left at its old `~/` path, because arm N
+writes into its run folder by absolute path and the armed queues use the old paths; arm N keeps
+the store's shards mapped. Arm N and all seven queues ran on unchanged. `stage1_job.sh` now names
+the new paths (old copy kept as `stage1_job.sh.before-move`), so every stage-1 shard records one
+`--run` path. The links go once arm N and stage 1 have finished.
+
+Full test suite inside `<cluster-root>` (2026-11-30). The working tree (1 154 files;
+two compilation receipts that iCloud had offloaded from the Mac left out, neither read by any
+test) was copied to `crystalatlas-tests-20261130/code` (fingerprint `98e353025db59842`, the same on
+both sides) and run on tcm-pc10: 2 145 passed, 6 skipped (pymatgen absent from the training venv,
+2; a CUDA-less check, 1; the frozen MP20 pilot bundle, 3), 2 expected failures (the documented F6
+and H4/M3 defaults), 45 subtests passed, 26.6 min, exit 0.
+
+What was still outside `<project-dir>` after the move, and what was done (2026-11-30, owner:
+"I still see there are crystaltlas related directories outside <project>"): three links in `~` and
+pytest's temporary folders on tcm-pc10's `/tmp`. The seven stage-1 queues were stopped (idle, no
+job running) and started again from `stage1_queue.sh` with absolute <project> paths (logic unchanged;
+old copy `stage1_queue.sh.before-move`), at 04:21 UTC, with the same shards per host; their logs
+read as before (pc10: arm G skipped, waiting for N; pc38: waiting for N). The `mp20eval` link was
+then removed. The `mp20train3` and `mp20full` links stay until arm N's training ends, because its
+running process resolved its imports, output folder and store through them when it started;
+`remove_links_after_N.sh` on tcm-pc38 removes exactly those two links once the process and its
+launcher have gone (checked by process id and command line, twice a minute apart). tcm-pc10's
+`/tmp/pytest-of-<user>` (all CrystalAtlas test folders) moved to `crystalatlas-tests-20261130/
+pytest-tmp-pc10`. tcm-pc38's `/tmp/pytest-of-<user>` and `/tmp/torchinductor_<user>` are not
+CrystalAtlas (no such tests here; this code never uses inductor) and were left alone. From now on
+launchers source `<cluster-root>/env.sh` (torch kernel, pip, inductor, triton and
+matplotlib caches inside <project>; no computed value changes), `stage1_job.sh` included (old copy
+`stage1_job.sh.before-env`), and test runs pass `--basetemp` inside <project>. A second full run on
+those settings started at 04:23:48 UTC.
+
+Runs inside `<project-dir>` enforced (2026-11-30, owner: "take steps to move these folders
+inside as well, and make sure you run inside <project> everytime"). `<cluster-root>/
+env.sh` now defines `require_inside_<project> PATH...`, which refuses unless the working directory and
+every path lie inside `<project-dir>`, both as written and with links resolved, and refuses
+`..` escapes; `guard_test.sh` exercises all eleven cases on tcm-pc10 (old link paths, `/tmp`, a
+link inside <project> pointing out, a working directory outside, and the three launchers' own path
+sets), all right. The active launchers call it: `train_arm.sh` (now literal <project> paths, caches via
+`env.sh`; arm N's running process keeps reading its as-run copy, `train_arm.sh.before-move`, which
+the replacement did not touch), `stage1_job.sh` and the tests' `run_tests.sh`. The 33 launchers of
+finished experiments (csp, mp20eval smoke, mp20full bundle, mp20train, mp20train2, mp20train3
+profiles, phasec, phasec2-4, scaling) were repointed at the <project> folders, prefixes only, each
+original kept as `NAME.as-run`; no launcher on the cluster names a `~` path now except the link
+remover's two targets. The two links themselves stay until arm N's process exits, unless the owner
+chooses to stop N.
+
+Arm G restarted (registered 2026-11-30, before launch; owner: "Restart G on pc10 inside <project>").
+Same registered arm and command, from scratch on tcm-pc10: code folder
+`crystalatlas-mp20train3-20261129/code` (fingerprint `e38f1006ce51ff2a`, untouched since the first
+launch), the same arguments and seed, through `train_arm.sh G` with every path inside
+`<project-dir>` (the guard checks them). The killed run is kept as `runs/arm-G-killed-20261129`
+with its logs as `logs/arm-G.*.killed-20261129`. Prediction: no path enters any computed value
+(seeds are explicit; the store is opened and checked by fingerprint), and training is deterministic,
+so the restarted run reproduces the killed run's 98 epoch records (`epoch-0000` to `epoch-0097`)
+bit for bit in every metric, as are the baseline, after-composition and after-cover evaluations and
+selections. Any difference is a reproducibility defect to be found before the D4 reading. Expected
+time about 23 h (5.0 h to the end of the cover phase, about 9.1 min per geometry epoch). The four
+tcm-pc10 stage-1 queues are re-armed so they wait for G, then run G's and N's shards 0-3.
+
+Second full test run inside <project> (temporary files under `--basetemp` in <project>): 2 145 passed, 6
+skipped, 2 expected failures, 45 subtests, 27.6 min, the same as the first. Its launcher then died
+with "Stale file handle": `run_tests.sh` had been replaced from the gateway host while the bash reading it
+ran on tcm-pc10, and on NFS that invalidates the reader's handle. Arm N's launcher on tcm-pc38
+reads `train_arm.sh`, which was replaced the same way, so it will likely fail before writing
+"finished arm-N exit S", the line the stage-1 queues wait for. `finish_line_N.sh` (tcm-pc38, from
+08:26 UTC) waits for N's training process to exit and, if the launcher wrote no line within 60 s,
+writes it: "exit 0" only if `runs/arm-N/result.json` (written last by a completed run) has status
+"trained", otherwise "exit unknown", which the queues treat as failed; the line names its writer.
+Its four decisions were checked on test inputs. Rule from now on: never replace or edit a file a
+running script reads; write a new file under a new name.
+
+GPU-use profile of a production geometry step (registered 2026-11-30, speed only, owner: "Yes,
+profile it"). `profile_gpu_v7.py` gained two opt-in options (`--memory-fraction`; training-only
+runs read just the run's contract) and now refuses a `--phases` list that is not a prefix of the
+schedule. Arm N's contract on the first 2048 training records of the full store, batch 64, mixed
+batching, fused-v1/fused-v1/batched-v1, 8 GB workspace, beside arm G on tcm-pc10 with GPU memory
+capped at 40 %; per-process GPU use sampled with `nvidia-smi pmon`. Folder
+`crystalatlas-gpuprof-20261130`. Prediction: the host side dominates. More than half of a
+geometry step's wall time is Python on the CPU (batch assembly, exact audit and re-encoding,
+per-part calls), and this process keeps the GPU busy less than 30 % of the time.
+
+GPU-use profile read (2026-11-30, 08:28-08:42 UTC, tcm-pc10 beside arm G). Geometry, batch 64:
+0.524 s per step, 122 records/s (production arm N on tcm-pc38: about 1.6 s per step). Per-process
+GPU use from `nvidia-smi pmon`: this process 23.8 % mean SM while active (G 17.9 %). cProfile of
+one geometry epoch (32 steps, 18.7 s): the network itself (transformer forward 0.38 s, backward
+0.38 s, optimizer 0.33 s) is about 6 %. `linalg_svdvals` in `field.reduce_cartesian_to_intrinsic`
+takes 5.36 s (29 %, 84 ms per call, 2 calls per step). Per-record Python work in building the
+geometry targets is about 40 %: Loewner metric and pullback (2 048 calls, 1.8 s), endpoint and
+residual draws (0.9 s + 0.3 s), torus canonicalization (4 160 calls, 1.3 s), small `solve` and
+`eigh` calls (0.95 s, 0.72 s), and 11 271 `.item()` host synchronizations (1.48 s). Batch assembly
+and collate are about 5 % (the audit is memoized after the warm epoch). Prediction holds: the
+host side dominates and this process keeps the GPU busy under 30 %. This corrects the attribution
+given to the owner earlier the same day (batch preparation and the exact checks): they are not
+the geometry bottleneck. The bottlenecks are the svdvals call and the per-record target loops.
+
+Arm G restart reproducibility, read 2026-11-30 18:25 UTC: prediction holds. All 98 epoch records
+the killed run wrote (`epoch-0000` to `epoch-0097`) and the baseline, after-composition and
+after-cover evaluations and both selections (103 files) are identical to the restarted run's, as
+parsed JSON, every metric equal as a float. Only the stored checkpoint digests differ: checkpoints
+also hold provenance (creation time) and the data contract's store path. The weights themselves
+are not yet compared; that needs a GPU host. So the full-scale training is reproducible across
+the move into <project> and a fresh launch. Progress at 18:18 UTC: G at geometry epoch 57 of 120
+(about 8.9 min per epoch, ending about 03:40 UTC on 1 December); N at geometry epoch 99 of 120
+(about 13 min per epoch, ending about 23:00 UTC).
+
+Opt-in rank-certificate backend (2026-12-01, owner: "start making the SVD and target loops batched
+and exact"). `crystalatlas.nn.field.RANK_CERTIFICATE_BACKENDS = ("device-v1", "host-lapack-v1")`;
+the geometry field carries the choice at run time (default `device-v1`, not in the state dict or
+any manifest); `--rank-certificate` on the training runner and the CSP evaluator (recorded in the
+CSP header only when not the default). Measured on tcm-pc10 for batches of 64 centred Float64
+Jacobians: cuSOLVER `svdvals` 1.3 ms (8 atoms, d = 12), 480 ms (20 atoms, d = 40), 620 ms (d = 57);
+LAPACK on the host 0.7, 5.5 and 8.6 ms, max relative difference 3.3e-13. `eigvalsh(J^T J)` was
+rejected (relative error up to 8e-9). `tests/test_rank_certificate_backend.py` (9 tests, CPU and
+CUDA): every reduction returns the same tensor bit for bit under both backends; both refuse the
+same inputs with the same message, except the printed condition number of an exactly deficient
+matrix on CUDA (rounding noise, about 1e16); the training path passes the backend through and
+its losses are bit-identical; the default is `device-v1`. Neighbouring field, path, objective
+and CSP tests: 73 passed. Speed A/B registered before running: the production geometry profile
+(as on 2026-11-30, without cProfile) under each backend, back to back on tcm-pc10 beside arm G.
+Prediction: `host-lapack-v1` cuts the time per geometry step by at least 25 % (the device SVD
+was 29 % of it).
+
+Rank-certificate speed A/B read (2026-12-01, 02:30-02:56 UTC, tcm-pc10 beside arm G, code
+`8da088d9f53ddd99`): geometry, batch 64, 0.486 s per step under `device-v1` and 0.395 s under
+`host-lapack-v1`, 18.7 % less (131.6 -> 162.1 records/s); composition and cover unchanged
+(0.055/0.055 and 0.199/0.193 s). The registered prediction (at least 25 %) fails. The likely
+reason, not measured: the cuSOLVER cliff applies only to batches holding a crystal with more than
+about 32 tangent coordinates, and the host route adds a copy and a synchronization of its own. The
+option stays opt-in, a measured 1.23x on geometry steps.
+
+Geometry path option `batched-v3` (2026-12-01): `batched-v1` with the residual-action draws issued
+by the same calls in the same order (`randperm` per identical-orbit group, then the P-1 sign bits
+or the normalizer gauge's per-orbit and automorphism indices) but read back once per batch, then
+built by the legacy construction. Tests (tcm-pc10, CPU and CUDA, relabel-v1, normalizer-v2 and
+normalizer-v3, sampled and Rao-Blackwell targets): the same draws consumed and the losses, the
+sampled losses and every path state equal to `batched-v1` bit for bit; at least one host read
+fewer per record. Speed A/B registered before running: the production geometry profile with
+`--rank-certificate host-lapack-v1`, `batched-v1` then `batched-v3`. Prediction: `batched-v3`
+cuts the geometry step time by at least 10 % more. The profile showed 11 271 `.item()` calls,
+1.48 s of an 18.7 s epoch, about 8 %, mostly these draws; removing the synchronizations should
+also let the GPU work overlap the host.
+
+`batched-v3` speed A/B read (2026-12-01, 02:59-03:25 UTC, tcm-pc10 beside arm G, code
+`903212f9548ee3c7`, both with `host-lapack-v1`): geometry 0.396 s per step (`batched-v1`; the
+certificate A/B gave 0.395, so the measurement repeats) against 0.389 s (`batched-v3`), 1.8 %
+less. The registered prediction (at least 10 %) fails: the residual-draw reads were not most of
+the 11 271 host reads. The option stays (bit-identical, tested); it is not worth enabling on its
+own. A fresh cProfile of the geometry epoch with both options follows, to re-rank the remaining
+cost before further work.
+
+Geometry cProfile with `host-lapack-v1` and `batched-v3` (2026-12-01, 03:25-03:39 UTC, tcm-pc10,
+one epoch of 32 steps, 14.27 s under the profiler; 18.7 s on 2026-11-30 without the options).
+Remaining cost, re-ranked: `expand_padded` 3.04 s (21 %), of which the per-record Loewner metric
+from the latent (`_metric_from_latent`, 2 048 calls) is 1.94 s; per-chart lattice pullback
+metrics 1.51 s (11 %; `_loewner_pullback_metric`, 1 178 calls); torus canonicalization 1.35 s
+(9 %; 4 160 calls, one `solve` each); `inspect_gradients` 1.29 s (9 %, 64 calls); the host
+certificate 1.30 s (svdvals 0.41 s; the copy also absorbs the wait for the GPU work queued
+before it); 10 924 `.item()` calls 1.20 s, outside the residual draws; batch assembly 0.94 s;
+the network's forward and backward about 0.76 s. Next targets in order: the per-record Loewner
+metrics inside `expand_padded` and the pullback (about 32 %, deterministic functions of each
+step's states, so batchable to rounding), then the torus canonicalization, then the source of
+the remaining host reads.
+
+Geometry path option `batched-v4` (2026-12-01): the draws and paths of `batched-v3`, expanded by
+one `PaddedCoverPlan` per batch with the new plan option `chart_rows="per-row-v1"`. Finding while
+building it: the Loewner bounds (lower, upper) are per cover, not per model (three covers of the
+test fixture give three pairs), so grouping by chart, as `PaddedCoverPlan` (default
+`per-chart-v1`, unchanged; the mixed-v1 sampler uses it) and `lattice_pullback_metrics_by_chart`
+do, leaves dozens of groups in a mixed batch. That is why the 2026-12-01 cProfile counted 1 178
+pullback calls in 32 steps. `per-row-v1` passes the bounds as per-row tensors
+(`loewner_whitened_metric_rows`: the same formulas, with `ln c` by `torch.log` of the row values),
+so the chart metric, the torus canonicalization and the pullback metric are each one batched call;
+the per-record rows are stacked with `pad_sequence` and the composition rows sent in one transfer.
+Tests (tcm-pc10, `tests/test_batched_v4_expansion.py`, 33 pass, CPU and CUDA): the per-row map and
+its gradient equal the scalar map to 1e-13/1e-12; both plan modes equal the per-record bridge and
+the per-record pullback metric to 1e-12, with the identity on padded slots whatever they hold; ball
+rows stay apart; and the objective consumes the same draws, builds bit-identical paths and gives
+`batched-v3`'s losses (rtol 1e-10) and geometry-field gradients (rtol 1e-8) for relabel-v1,
+normalizer-v2 and normalizer-v3, sampled and Rao-Blackwell targets, loewner-v2 and ball-v1 (the
+ball chart falls back to the per-chart pullback). `test_mixed_sampler.py`, `test_padded_batching.py`
+and `test_batched_cfm_paths.py` still pass.
+
+Speed A/B registered before running (tcm-pc10, beside G's four CSP shards, which share the GPU):
+the production geometry profile (arm N's contract, 2 048 records, batch 64, `host-lapack-v1`,
+memory fraction 0.25 so the profile cannot take the shards' memory), alternated `batched-v3`,
+`batched-v4`, `batched-v3`, `batched-v4` because the shards' load drifts. Prediction: the mean
+`batched-v4` geometry step time is at least 15 % below the mean `batched-v3` one, and each pair
+shows a reduction. Basis: the per-record chart metric (1.94 s), the per-chart pullbacks (1.51 s)
+and half the canonicalization solves (about 0.65 s) were about 4.1 s of the 14.3 s profiled epoch,
+discounted for cProfile's inflation of Python-heavy code. Absolute times are not comparable with
+the earlier A/Bs, which ran beside training, not beside CSP shards.
+
+`batched-v4` speed A/B, first attempt (2026-12-01 05:05-05:18 UTC, tcm-pc10, code
+`8e54b9e0c549b64f`): not read. The first `batched-v3` run reached the geometry phase and stopped
+on the 0.25 memory cap (a 700 MiB allocation; the cap did its job, and G's four CSP shards ran
+on). The phases it did finish show the measurement is not usable beside the shards anyway: the
+GPU was 99.8 % busy and the cover phase took 1.665 s per step against 0.193 s beside training
+earlier today, so step times would mostly measure the shards. The registered A/B waits for a free
+GPU; the prediction stands unchanged. (An earlier launch at 05:04 stopped on argument parsing: the
+code copy held a stale `profile_gpu_v7.py`; nothing ran.)
+
+Full test suite on the current tree (2026-12-01 05:20-05:51 UTC, tcm-pc10 beside G's CSP shards,
+code `59e91957c943481b`, with the rank-certificate option, `batched-v3` and `batched-v4`): 2 200
+passed, 6 skipped, 2 xfailed, 0 failed (2 145 passed on 2026-11-30 before these changes).
+
+Stage-1 CSP on one GPU (owner, 2026-12-01: "we need to free one of them"; "Yes, halt pc10"). At
+06:47 UTC the four tcm-pc10 queues were stopped by process group (`stop_queues.sh`), which also
+ended arm G's shards 0-3 mid-run; the STOP file was not used, since pc38's queues read it too.
+Progress kept, checked at 06:48 UTC: G shards 0-3 hold 176, 175, 168 and 168 finished cases, no
+torn line, and one structure line per finished case. pc10's GPU is free. tcm-pc38 is untouched:
+N shards 4-6, then its queues run G shards 4-6. To finish later, after pc38's queues are done:
+`stage1_job.sh G k --resume` for k = 0-3, then `stage1_job.sh N k` for k = 0-3 (not started), at
+most three at a time on one GPU. Each case has its own seed, so the resumed shards give the same
+measurement as an uninterrupted run, and cross-host results are bit-identical (2026-11-28), so
+shards from both hosts merge as registered. Nothing about the protocol changes.
+
+Stage-1 resume (2026-12-02). pc38's queues finished N shards 4-6 (2026-12-01 13:25-13:59 UTC) and
+G shards 4-6 (2026-12-02 04:30-05:34 UTC), 1 258 cases each, and exited. At 05:59 UTC G shards 0-2
+were relaunched on tcm-pc38 with `--resume` (code `a814735abcaa8dfb`, the same as all 13 earlier
+stage-1 launches), three at a time; their earlier `.jsonl`, `.structures.jsonl` and `.log` were
+copied to `*.before-resume-20261202` first. By 06:18 UTC they had added 9, 8 and 7 cases. G shard 3
+and N shards 0-3 follow by hand.
+
+`batched-v4` speed A/B, amendment registered before running (owner, 2026-12-02: run it on pc38
+when G shards 0-2 finish, before the next stage-1 batch). Changed: the host is tcm-pc38 with an
+idle GPU (a one-shot waiter starts it only after G shards 0-2 have exited and no compute process
+is on the GPU), and the memory fraction is 0.4 (0.25 stopped the geometry phase on 2026-12-01).
+Unchanged: code `8e54b9e0c549b64f`, the production geometry profile (arm N's contract, 2 048
+records, batch 64, `host-lapack-v1`), the order `batched-v3`, `batched-v4`, `batched-v3`,
+`batched-v4`, and the prediction (mean `batched-v4` geometry step time at least 15 % below the
+mean `batched-v3` one, and a reduction in each pair). Absolute times compare with the 2026-11-30
+production profile only as a cross-check: that ran on pc10 beside training.
+
+Stage-1 interim look (owner, 2026-12-02 ~09:30 UTC: "Yes, early look"). Not the registered
+measurement and not a stopping point: the D4 test stays the full-test pymatgen McNemar. Read from
+the finished shards 4-6 of both arms (3 771 paired cases, 43 % of the 8 803 accepted test rows),
+with the evaluator's internal certified matcher (length 0.3, angle 10 degrees), not pymatgen.
+match@20: N 0.6237, G 0.6295 (SE 0.008 each); times 8 803/9 046 for the registered denominator,
+N 0.607, G 0.613. Discordant pairs: G only 229, N only 207 (interim exact McNemar p = 0.31).
+First-attempt match (the top-class attempt, not the iid-v1 match@1 of stage 2): N 0.332, G 0.372.
+match@20 by primitive atom count, N / G: 1-6 atoms 0.886 / 0.912, 7-12 0.643 / 0.627, 13-20
+0.326 / 0.334. Mean internal RMS of the best match 0.070 / 0.071 (units not yet checked against
+pymatgen's normalized RMS). Valid candidates 19.90 / 19.93 of 20; no request errors. Shards 4-6
+are the last three of seven record-hash shards, so they need not be representative.
+
+`batched-v4` speed A/B, result (2026-12-02 19:46-20:59 UTC, tcm-pc38, idle GPU, memory fraction
+0.4, code `8e54b9e0c549b64f`, as amended above). Geometry seconds per step at batch 64 over 32
+steps: v3a 0.4957, v4a 0.3285, v3b 0.4922, v4b 0.3273. Means: `batched-v3` 0.4940, `batched-v4`
+0.3279, a 33.6 % reduction (pairs: 33.7 % and 33.5 %); records per second 129.6 -> 195.2. The
+composition (0.081 s) and cover (0.210 s) phases are unchanged, as they should be. Prediction (at
+least 15 % lower, a reduction in each pair): supported, with margin. The registered basis put the
+saving at about 4.1 s of a 14.3 s profiled epoch; the measured epoch fell from 15.8 s to 10.5 s.
+Not yet shown: the wall-clock saving of a full training run (validation and logging are outside
+these steps). `batched-v4` stays opt-in; the default is the owner's decision.
+
+Stage-1 last batch: after the A/B, pc38 sat idle from 20:59 to 22:03 UTC because the launch was
+waiting on this session, which had ended. G shard 3 (`--resume`, from 169 cases) and N shards 0
+and 1 were launched at 22:03 UTC (code `a814735abcaa8dfb`). N shards 2 and 3 follow.
+Hand-off (owner, 2026-12-03: "Yes, set it up"): `wait_then_N23.sh` on pc38, started 22:05 UTC,
+waits until G 3, N 0 and N 1 have exited, then starts N shards 2 and 3 once each (skipping any
+already started) and exits. It honours the STOP file and starts nothing else.
+Hand-off, second version (2026-12-03 ~11:35 UTC): the owner's own jobs now share pc38's GPU (1.8 GB
+free), and `stage1_job.sh` refuses once under 3 000 MiB, so `wait_then_N23.sh` could have left N 2
+and N 3 unstarted. It was replaced by `wait_then_N23b.sh`, which waits for 4 500 MiB before each
+launch. The running shards were not touched; an out-of-memory error would end a shard with a
+traceback (no handler on the sampling path records it as a failed attempt), and none has occurred.
+
+## Stage 1 complete; scoring plan fixed before any pymatgen score exists (2026-12-04)
+
+All 14 shards finished with exit 0 and no traceback (last: N 3, 2026-12-04 00:45 UTC): 8 803 cases
+per arm. Merge with `merge_csp_shards_v7.py`, then `score_benchmark_pymatgen_v7.py csp` (the
+registered evaluation code folder, `a814735abcaa8dfb`) against `test.csv` (`dd605c75...`, 9 046
+rows), on tcm-pc38's CPU. The registration names the matcher and the denominator but not the
+scorer's validity rule. Fixed now: D4 reads `at_20` of the `pymatgen` matcher under
+`cdvae-structural`, the scorer's published rule; the `harness` rule is reported beside it and
+decides nothing. Pairing: by `test.csv` row (material id), all 9 046 rows, absent rows missing for
+both arms. Decision rule unchanged. The interim look of 2026-12-02 (certified matcher, 3 771 pairs)
+has been seen; it changes none of this.
+Scoring run (2026-12-04). On tcm-pc38: both merges 07:16-07:17 UTC (exit 0; harness match@20 with
+the certified matcher, over 8 803 cases: N 0.6190, G 0.6274), then pymatgen scoring of N
+07:17-07:53 UTC (exit 0; read below) and of G from 07:53 UTC. The owner then asked to move the CPU
+work to the Mac because pc38 was about to be shut down: G's scoring was stopped unfinished (no
+output written), and both arms are rescored on the Mac so that one pymatgen version scores both
+(the Mac's adapter venv has pymatgen 2026.10.16; the cluster's has 2026.10.24). Inputs copied
+through the gateway host with equal sha256 (merged results, structure exports, `test.csv` `dd605c75...`),
+code folder fingerprint `a814735abcaa8dfb` recomputed on the Mac. The cluster's N score is kept
+as a cross-check of the version change. Cluster N, pymatgen 2026.10.24, cdvae-structural rule,
+denominator 9 046: match@20 0.67776, match@1 (first candidate) 0.34623; certified matcher 0.60170
+and 0.31660; rotations-only pymatgen 0.67588.
+
+## Result: D4 (read 2026-12-04)
+
+Scored on the Mac, 08:30-09:00 UTC, both arms in parallel, exit 0, no pymatgen errors (pymatgen
+2026.9.24 with pymatgen-core 2026.10.16, Python 3.12.9; code `a814735abcaa8dfb`). Outputs and the
+test script are on the shared home in `crystalatlas-mp20eval-20261129/scores/` (`*.pymatgen-mac.json`,
+`d4_result.json`, sha256 equal on both sides). Per-row outcomes were recomputed with the scorer's
+own functions and equal its totals; both files list the same 9 046 `test.csv` rows in the same order.
+
+| test.csv rows (9 046), pymatgen, cdvae-structural | N (`nu-first-v1`) | G (`group-first-v1`) |
+|---|---|---|
+| match@20 (`top-classes-v1`) | 0.67842 (6 137) | **0.68793** (6 223) |
+| first candidate (not the registered iid-v1 match@1) | 0.34601 (3 130) | 0.39664 (3 588) |
+| mean RMS of the best match, at 20 | 0.1125 | 0.1120 |
+| mean RMS, first candidate | 0.1040 | 0.1052 |
+| mirror-image effect at 20 (pymatgen - rotations-only) | 0.0019 | 0.0015 |
+
+**D4, primary:** G minus N in match@20 = +0.0095 (G only 648, N only 562, both 5 575), exact
+two-sided McNemar p = 0.0145. **The prediction (no significant difference) is falsified.** By the
+registered decision rule, G is higher with p < 0.05, so the default becomes group-first; the code
+default is not changed until the owner confirms. Under the `harness` rule (reported, not deciding)
+the result is the same: +0.0096, p = 0.0130. The first-candidate rate differs more (+0.051, G only
+950 against 492, p = 7e-34), but the first candidate is the top-class attempt, not the registered
+match@1.
+Calibration (not a gate): the better arm's match@20 0.688 is inside the 80 % interval 0.40-0.70,
+above its centre 0.55.
+Version check: the cluster's score of N (pymatgen 2026.10.24) gives match@20 0.67776 and first
+candidate 0.34623, against 0.67842 and 0.34601 on the Mac: 6 and 2 cases of 9 046 change with the
+pymatgen version. D4 used one version for both arms.
+Against the literature (published values, not rerun here): match@20 DiffCSP 0.779, CrystalFlow 0.783,
+uFlowCSP 0.836; RMS at 20 DiffCSP 0.049, CrystalFlow 0.058. CrystalAtlas is about 9-15 points lower
+in match rate and about twice their RMS: its matched structures are farther from the target.
+Not yet read: stage 2 (the better arm, G, on the reduced-formula track and under `iid-v1`).
+
+Default switched (owner, 2026-12-04: "Yes, switch it", in answer to "Should I switch the default
+to group-first?"). New runs of `scripts/train_research_v7.py` train `group-first-v1` unless they
+declare the new option `nu-first`: `with_default_factorization` appends `group-first` to an
+`--options` list that names neither, and the run records the expanded list. `ModelConfig`'s field
+default stays `nu-first-v1`, because configs omit the field at that value (historical
+fingerprints) and `run_config` rebuilds every earlier run from its recorded options: `default`,
+no options and lists without `group-first` (arm N's `band-limited-time`) still rebuild as
+nu-first, and `--options nu-first` has the legacy fingerprint. Tests first
+(`tests/test_research_options_v7.py`, five new: three failed before the change, the two that pin
+old runs passed before and after); then that file and the seven other test files that import the
+runner, Mac CPU: 125 passed, 1 skipped (CUDA), 1 xfailed (the dyadic time-feature default, H4/M3).
+Not committed.
+
+## Stage 2a: arm G, match@1 under `iid-v1` (registered 2026-12-06, before any of it ran)
+
+Owner decision: "match@1 first", in answer to "Which part of stage 2 should start on pc38?". Stage 2
+is split: 2a (this entry) is `iid-v1` at one candidate on both tracks; 2b (the reduced-formula
+track under `top-classes-v1`, 20 candidates, about two days) waits for a later decision. Arm G's
+`after-geometry` checkpoint, test partition, both tracks, `iid-v1`, one candidate, `mixed-v1`,
+`--skip-map --skip-consensus --save-structures`, three shards on tcm-pc38 only (tcm-pc10 is the
+owner's), code `a814735abcaa8dfb` (the stage-1 folder, unchanged). Scripts on the shared home:
+`stage2_iid_job.sh` (stage 1's job with only the protocol, tracks, candidate count, shard count and
+output folder changed) and `stage2_iid_launch.sh` (one shot: starts the three shards 10 min apart,
+waits for all three, merges, scores with pymatgen on the CPU; honours the STOP file, stops at the
+first failure, never overwrites).
+
+Measurements (pymatgen StructureMatcher stol 0.5, ltol 0.3, angle_tol 10; `cdvae-structural`;
+denominator 9 046 per track, the 243 rejected rows are misses) and predictions, fixed now:
+- match@1, primitive-count track (the literature's setting): the registered calibration stands,
+  0.35, 80 % interval 0.22-0.48. Updated point after stage 1 (written here before the run, the
+  registered interval is what is read): 0.33, because on validation (P-D2) the iid first attempt
+  matched about 0.6 times as often as the top-class first attempt, and stage 1's top-class first
+  candidate was 0.397; the ratio is likely closer to 1 on the full set, where the classes are
+  more often right.
+- match@1, reduced-formula track (new): 0.25, 80 % interval 0.15-0.38.
+- Descriptive, not tested: the paired primitive-count table against stage 1's first candidate,
+  mean RMS of matched first attempts, and the published match@1 values (DiffCSP 0.515, FlowMM
+  0.614, CrystalFlow 0.620, MaskGXT 0.738), which are not rerun here.
+
+Stage 2a, first attempt failed (2026-12-05 23:39 UTC to 2026-12-06 00:05 UTC, no result read).
+The launcher was first refused by `require_inside_<project>` (it ran from the home folder; it now
+changes to the evaluation folder first). The relaunch started shards 0-2, but shard 0 stopped after
+its 20 min setup (loading the shard's 2 934 test records) with `DomainError: the consensus rule needs
+at least two candidates`: `evaluate_csp` refuses one candidate even with `--skip-consensus`, and
+smoke test A had used more. Shards 1 and 2, still in setup, were stopped by PID; the outputs are kept
+in `stage2-failed-1cand-20261206/` and `logs/stage2-failed-1cand-20261206/`. No case was computed.
+Amendment, before any case: two candidates instead of one, with no code change (the code folder
+stays `a814735abcaa8dfb`). Under `iid-v1` the candidates are independent selector draws, so the
+first of two is one i.i.d. draw, the measurement registered above; match@1 is read from it as
+registered, and the second candidate is reported only as match@2 (descriptive). The predictions
+above are unchanged. Relaunched 2026-12-06 00:06:54 UTC (shard 0; shards 1 and 2 at 10 min
+intervals).
+
+Stage 2a interim look (2026-12-06 04:10 UTC, not a result): all three shards running since 00:06,
+00:16 and 00:26 UTC, no error, still on the primitive-count track (5 820 of 17 606 cases). The
+harness's certified matcher (stricter than pymatgen, and over computed cases rather than the 9 046
+rows): first candidate 0.278, either of two 0.348; median sampling 6.0 s per case, about six times
+the 1 s assumed, so the run ends near 11:30-12:00 UTC rather than after four hours.
+
+## Step 1 of the 2026-12-06 review (registered 2026-12-06, before any of it ran)
+
+Owner decision: "Start step 1", in answer to "Shall I start plan step 1, the checks that need no
+retraining?" (review `artifacts/peer_review_2026-12-06/REVIEW.md`, section 7).
+
+Code (tests first; each new test failed before its change):
+- H1: `evaluate_csp` accepts one candidate when the consensus rule is skipped, and still refuses
+  one candidate with consensus and zero candidates always
+  (`tests/test_csp_evaluation_v7.py::test_one_candidate_is_allowed_only_without_the_consensus_rule`).
+- 5.3(d) velocity anti-annealing, opt-in: `flow.anti_annealed_field` integrates
+  `(1 + s t) v_t` with one `s` for the lattice block and one for the torus block;
+  `LearnedCrystalGenerator.velocity_anti_annealing = (s_lattice, s_torus)`, default `None`, used
+  by both geometry samplers and never by the likelihood path; `(0, 0)` returns the field itself,
+  so it equals the default bit for bit (tested on both samplers);
+  `evaluate_csp_research_v7.py --velocity-anti-annealing S_LATTICE,S_TORUS`, recorded in the
+  result header only when given, so earlier headers and resumes are unchanged
+  (`tests/test_velocity_anti_annealing.py`, parser test in `tests/test_csp_shards_v7.py`).
+  68 tests across the six touched or dependent test files pass (1 CUDA skip).
+- 5.3(c) the lattice score corrector is deferred: on E1, 73 % of the excess error sits in the
+  torus block, whose base is uniform and has no Gaussian score identity, and per-member corrector
+  noise needs its own reproducible streams. Not measured; reported as deferred.
+
+A1, analogue cover-class coverage (CPU on tcm-pc38, no model;
+`artifacts/peer_review_2026-12-06/analogue_coverage.py`, every choice in its docstring). For
+each validation and test record, training records with the same reduced-count pattern and the
+same formula units per primitive cell propose their Wyckoff tables with the species substituted
+by the least-distance count-preserving bijection, canonicalized as the selector's classes are.
+Coverage at k = the target's class key among the first k distinct proposals, under two orders
+fixed now (nearest analogue first; kernel vote with h = 1). On test, with stage 1's arm-G result,
+the union "analogue proposals at k or target table tried by the selector" is descriptive.
+Predictions:
+- A1a: validation coverage at k = 20 under the vote order is at least 0.55 (point 0.65).
+- A1b: test union at k = 20 is at least 0.80 (selector alone 0.691); point 0.84.
+- A1c: coverage at k = 1 under the vote order is at least 0.30.
+Decision: if A1b holds, build the pooled prior of review 5.2 (fitted on validation log loss); if
+the union adds less than 0.05, the analogue route is dropped.
+
+S1, anti-annealing screen (GPU on tcm-pc38 after stage 2a has finished and been scored; owner's
+rule: pc38 only). Arm G `after-geometry`, validation partition, the first 600 records in
+record-id order (`--max-cases 600`; record ids are hashes, so the prefix is a fixed pseudo-random
+subset), primitive-count track, `top-classes-v1`, 20 candidates, `mixed-v1`, MAP and consensus
+skipped. Arms: control (no option), `--velocity-anti-annealing 0,2`, `0,5`, `0,10` (torus block
+only; the lattice is left alone because its error is the smaller part). Primary: match@20 on the
+certified matcher, each arm minus control, exact two-sided McNemar by record; secondary: mean RMS
+of matched first attempts and structural validity.
+Predictions:
+- S1a: the best of the three arms is higher than control by at least 2 points; point +4.
+- S1b: s = 10 has lower validity than control (more coincident atoms).
+- S1c: matched RMS falls monotonically in s.
+Decision: an arm becomes a candidate for the test protocol only if it beats control with
+p < 0.05 after a Holm correction over the three arms; it is then reported as a separate,
+declared sampler, never as the default, until the owner decides.
+
+Step 1 launch record (2026-12-06). Code folder `crystalatlas-review-20261206/code` (109 files:
+`src`, `scripts`, `pyproject.toml`, the crystallography receipt and the A1 script; fingerprint
+`3bbd6f118a28c993`, equal on the Mac and the host). A1: the script caches each group's
+normalizer row permutations (the class key is the same minimum over the same permutations; it
+checks itself against `canonical_table` on 20 validation records before running) and skips the
+training records' own keys, which are never used. Smokes on tcm-pc38: A1 with 50 and 300 records
+per partition (exit 0; numbers from a 300-record index are not read); the full A1 run started
+05:57:40 UTC at nice 19 beside stage 2a. S1: `s1_job.sh` smoke (`t5`, 2 validation records,
+05:59-06:07 UTC, exit 0, header records `velocity_anti_annealing [0.0, 5.0]`; numbers not read).
+`s1_queue.sh` (one shot: waits for stage 2a's launcher to exit, then the four arms at most three
+at a time, >= 4500 MiB free, STOP files) is written but not armed: it waits for the owner.
+A1's first full run (05:57 UTC) failed at 06:06 UTC before any result: `OSError: Too many open
+files` while mapping the store's shards (the launcher lacked the `ulimit -Sn 65536` of the job
+scripts; its last log line also said exit 0 because `$(date)` reset `$?`). Both fixed in
+`a1_run.sh` (no code change, fingerprint unchanged); relaunched 06:12:41 UTC; the failed log is
+kept as `logs/a1_full.failed-nofile.out`. S1 queue armed 06:12:05 UTC (owner: "Yes, arm it", in
+answer to "Should the anti-annealing screen start automatically once stage 2a finishes?"); it
+waits for stage 2a's launcher to exit.
+
+A1 result (2026-12-06, 06:12:41-06:25:14 UTC, tcm-pc38 CPU at nice 19, code fingerprint
+`3bbd6f118a28c993`, 751 s; `out/a1_full.json` in the review folder). The cached class keys equalled
+`canonical_table` on the 20 check records; nu is divisible by the centring index on every
+training record (1.0000). Records without any analogue (no training record with the same count
+pattern and formula units per primitive cell): validation 43 of 8 771, test 40 of 8 803.
+
+| partition | order | k = 1 | k = 5 | k = 10 | k = 20 |
+|---|---|---|---|---|---|
+| validation | nearest | 0.636 | 0.838 | 0.875 | 0.896 |
+| validation | vote | 0.657 | 0.843 | 0.875 | 0.897 |
+| test | nearest | 0.621 | 0.839 | 0.876 | 0.898 |
+| test | vote | 0.648 | 0.841 | 0.877 | 0.900 |
+| test | union with stage 1 (vote) | 0.794 | 0.876 | 0.898 | 0.913 |
+
+Stage 1's selector alone tried the target table on 0.691 of test records.
+- A1a (validation vote coverage at k = 20 at least 0.55, point 0.65): 0.897. Supported; the point
+  prediction was far too low.
+- A1b (test union at k = 20 at least 0.80, point 0.84): 0.913. Supported.
+- A1c (vote coverage at k = 1 at least 0.30): 0.657 on validation. Supported.
+Decision, as registered: the union adds 0.222 (more than 0.05), so the pooled prior of review 5.2
+is built next, fitted on validation log loss. What this does and does not show: it is cover-class
+coverage, an upper bound on what a sampler using these proposals can match, not a match rate. The
+geometry must still be found, and a class proposed at k costs one of the 20 candidates. Still, a
+nearest-chemistry substitution with no fitted parameter names the target's class first for about
+two records in three, and within 20 proposals for nine in ten. At the same budget of 20 the trained
+selector reached 0.691. Training-set analogues are allowed under the protocol: only the training
+partition is indexed.
+
+Step 2 (throughput; owner, 2026-12-06: "Start step 2"). Working tree, not yet committed or
+copied to a cluster folder.
+- H3, exact resume (`scripts/train_research_v7.py`). The phase loop moved verbatim into
+  `run_phases`. `--checkpoint-every K` writes a resume point (trainer checkpoint plus the loop's
+  own state: phase, epoch, validation history, best weights so far, evaluations) after every
+  K-th epoch of a phase except its last. The point goes into a fresh folder, and the pointer
+  `resume-latest.json` is then replaced atomically. `--resume` continues from the latest point
+  only if every other argument and the rebuilt training contract equal the recorded ones.
+  Records the interrupted run wrote after the point are moved to `interrupted-after-*`, not
+  overwritten. `--stop-after-epoch` serves the tests. Tests (`tests/test_research_resume.py`):
+  - resume points change nothing;
+  - runs stopped after the last composition epoch, the last cover epoch and mid-geometry resume
+    to the uninterrupted run bit for bit (weights, optimizer moments, EMA, cursor, every epoch,
+    selection and evaluation record);
+  - later records are moved aside;
+  - a missing or tampered point is refused.
+- H4, patience (`--patience P`, default 0 = off, needs `--select-best`;
+  `ScalableTrainer.end_phase_early`). It ends a phase after P consecutive evaluations in which
+  neither weight candidate strictly improved the phase's best validation value. The trainer then
+  moves to the next nonempty phase's first epoch; the schedule's epoch counts stay the maximum
+  budget. Selection, best-weight restoration and the phase-end checkpoint proceed as usual. The
+  selection record gains `early_stop` and the scientific manifest gains `model_selection.patience`,
+  both only when the option is set. Tests:
+  - the trainer moves to the right boundary, skips empty phases, trains the next factor only,
+    and refuses inside an epoch, at a phase's first epoch and after completion;
+  - with scripted validation values the loop stops exactly where registered;
+  - patience 0 equals the plain loop;
+  - runs stopped one evaluation short of each stop resume to the uninterrupted run. A mutation
+    that drops the restored count fails both cases.
+  Suites importing the runner or the trainer: 162 passed, 2 skipped, 1 xfailed. Lint adds
+  nothing (the I001 import-order finding is in HEAD).
+- H5, geometry throughput: mostly delivered already, so the review's statement needs this
+  correction. The review cited the 2026-11-30 profile, in which per-record target construction
+  was about 40 % of a geometry step. Since then three opt-in options have landed and been
+  measured, each against its predecessor:
+  - `--rank-certificate host-lapack-v1`: 1.23x (2026-12-01);
+  - `batched-v3`: 1.02x, bit-identical;
+  - `batched-v4`: 1.51x on an idle pc38 (2026-12-02), batching the Loewner metric, the torus
+    canonicalization and the pullback.
+  The full runs used `batched-v1` with `device-v1`, so the product (about 1.9x) has never been
+  measured in one setting, and no profile of the combination exists. Still visible in the 11-30
+  profile: `inspect_gradients` (two passes per step, about one tensor-wise `isfinite` and
+  reduction per parameter, around 20 % of a batch-16 step) and data collation (about 15 % at
+  batch 16, less at 64). Plan, registered now, to run on pc38 only when the GPU is free (after S1),
+  with the owner's go-ahead:
+  - H5a: one same-host A/B, alternated twice, of the full-run setting (`batched-v1`,
+    `device-v1`) against `batched-v4` with `host-lapack-v1`. Profile: production arm G
+    contract, 2 048 records, batch 64. Prediction: at least 1.7x geometry records per second
+    (point 1.9x) and unchanged composition and cover step times.
+  - H5b: a cProfile of the combination, to rank what is left before any new vectorization
+    (candidates: `torch._foreach` gradient statistics as an opt-in, and collation).
+  The review's gate (at least 2x) is read on H5a.
+
+H5a/H5b launch record (owner, 2026-12-06: "Yes, queue it", in answer to "Queue the H5a speed check
+on pc38 to run after S1?"). Folder `<cluster-root>/crystalatlas-h5a-20261206`.
+Code: the tested copy `crystalatlas-gpuprof-20261201/code-v4` of the 2026-12-02 A/B (fingerprint
+`8e54b9e0c549b64f`, read only); profiler `profile_gpu_v7.py`. `h5a_job.sh` runs the following on
+arm G's contract (`crystalatlas-mp20train3-20261129/runs/arm-G`), 2 048 records, batch 64, all
+three phases, `fused-v1` composition and cover batching, an 8 GB geometry workspace and memory
+fraction 0.4:
+- A = `batched-v1` with `device-v1` (the full-run setting);
+- B = `batched-v4` with `host-lapack-v1`;
+- the order Aa, Ba, Ab, Bb, then `profB` (H5b: B with `--cprofile-top 60`).
+Each run refuses to start on a STOP file, on less than 5 000 MiB free, or on any other compute
+process on the GPU. The prediction and the gate are as registered above. They are read on the
+mean geometry records per second of the four runs Aa, Ba, Ab and Bb; `profB` is only for ranking.
+Smoke (08:10-08:16 UTC, B only, 128 records, batch 16, memory fraction 0.1, beside stage 2a):
+exit 0. Its numbers are not read. The one-shot waiter `h5a_wait.sh`, armed 08:17:10 UTC, waits
+until stage 2a, the S1 queue and its arms have exited and the GPU has no compute process, then
+runs `h5a_job.sh` once. It honours the STOP files of this folder, the review folder and the eval
+folder.
+
+## Step 3 of the 2026-12-06 review: a converged, precision-oriented arm G (registered 2026-12-06, before any of it ran)
+
+Owner, 2026-12-06: "Start step 3". Why: arm G stopped while still improving. Its cover
+validation NLL (EMA) fell at every one of its last eight evaluations, 4.324 to 4.114 over
+epochs 26-40 of 40. Its geometry CFM validation fell from 7.707 to 7.298 over epochs 50-120 of
+120. Only the composition factor reached a minimum (epoch 26 of 30). Two precision options are
+implemented and tested but were never used at scale:
+- the isotropic `cartesian-v2` endpoint kernel, σ in ångström. The runs used `fractional-v1`
+  with σ = 0.03 in fractional units, which blurs a 15 Å axis by about 0.45 Å;
+- the Rao-Blackwellized CFM target `rao-blackwell-v1`, which removed 92 % of the late-time
+  target noise on E1.
+
+**Arm C3** (one run, tcm-pc38 only):
+- Arm G's recorded contract (`crystalatlas-mp20train3-20261129/runs/arm-G`), with only these
+  changes:
+  - options `band-limited-time,group-first,cartesian-kernel,rao-blackwell` (σ 0.05 Å, the
+    option's declared default);
+  - `--epochs 40,120,400` as maximum budgets, with `--patience 5` (evaluations without strict
+    improvement; with `--eval-every 2,2,10` that is 10, 10 and 50 epochs);
+  - `--checkpoint-every 10` (resume points, H3);
+  - speed options `--geometry-path-batching batched-v4 --rank-certificate host-lapack-v1`
+    (tested equal to `batched-v1` and `device-v1` to rounding).
+- Unchanged from G: profile `research-medium`, domain v7, split `upstream-v1`, batch 64 mixed,
+  learning rate 2e-4 for every factor, EMA 0.999 with `--select-best`, mixed evaluation
+  batching, 4 validation draws, seed 20261030, fused composition and cover batching, the 8 GB
+  geometry workspace.
+- Evaluation: the after-geometry checkpoint on S1's validation subset and protocol: the first
+  600 validation records in record-id order, primitive-count track, `top-classes-v1`, 20
+  candidates, `mixed-v1`, MAP and consensus skipped. It runs with the review folder's evaluator
+  (code `3bbd6f118a28c993`), the one that runs S1's control arm, so the pair differs only in
+  the checkpoint. The control is S1's control arm, arm G's after-geometry checkpoint, not yet
+  read.
+- What is confounded: convergence, the kernel and the target change together, as the review's
+  plan states. A positive result shows the bundle helps, not which part. Attribution is a
+  later factorial, run only if S3a holds.
+
+Predictions (match by the evaluator's certified matcher, the same for both arms):
+- **S3a (primary):** C3's match@20 on the 600 records is higher than the control's, exact
+  two-sided McNemar p < 0.05. Point +8 points, 80 % interval +3 to +14.
+- S3b: the gain on records with at least 13 primitive atoms is larger than on records with at
+  most 8 (descriptive; about 190 and 270 records).
+- S3c: the median matched RMS falls, by at least a third on records with at least 13 atoms.
+- S3d: the cover phase stops by patience before epoch 120, at a selected validation NLL below
+  G's 4.114 (point 3.95). The cover factor and its data are the same as G's; only the budget
+  differs. So this NLL is comparable across the two runs, unlike the geometry CFM loss, whose
+  kernel and target change.
+- S3e: the target table is tried on more of the 600 records than under the control.
+
+Decision: if S3a holds, the owner decides whether C3 gets the one full test evaluation (7
+shards, about 1.5 GPU-days). The test is not run without that decision, and nothing about the
+protocol changes for it. If S3a fails, C3 is not tested. The next step is then the factorial
+(kernel and target apart) on validation.
+
+Cost, fixed now:
+- the re-audit, about 3.5 h on pc38;
+- composition about 0.6 h;
+- cover at most 120 epochs at about 90 s each, about 3 h;
+- geometry at most 400 epochs, at about 140 s each if the 2026-12-02 rate holds under the new
+  kernel and target, about 15.5 h;
+- evaluations about 3-4 h.
+At most about 26 h in all, less if patience stops a phase. The validation CSP of C3 takes
+about 2-3 h. The launch waits for a free GPU (after stage 2a, S1 and H5a) and for the owner's
+go-ahead to chain it.
+
+Step 3 build record (2026-12-06). Folder `<cluster-root>/crystalatlas-step3-20261206`.
+- Code: a copy of the Mac working tree (`src`, `scripts`, `pyproject.toml`, the crystallography
+  receipt; 108 files, fingerprint `0bccead5c32b8205`, equal on the Mac and the host), with H3
+  and H4. It is not yet committed.
+- `train_c3.sh` (modes full, resume and smoke) and `eval_c3.sh` (the review folder's evaluator,
+  code `3bbd6f118a28c993`, with S1's protocol).
+- Smoke on tcm-pc38 beside stage 2a (11:10-11:24 UTC; numbers not read). Training on 64 records
+  per partition, epochs 1, 1 and 2, exit 0. The contract records `cartesian-v2` (σ 0.05),
+  `rao-blackwell-v1`, `patience: 5`, `batched-v4` and `host-lapack-v1`, and a resume point was
+  written after the first geometry epoch. The evaluator then loaded the smoke checkpoint and
+  ran 2 validation cases, exit 0.
+- `c3_wait.sh` (one shot: waits until stage 2a, S1 and H5a have exited and the GPU is idle,
+  trains C3 once, then runs its validation CSP only if training exits 0; no retries; STOP files)
+  is written but not armed. It waits for the owner.
+`c3_wait.sh` armed 11:25:25 UTC (owner, 2026-12-06: "Yes, arm it", in answer to "Arm C3 to start
+automatically once stage 2a, S1 and H5a are done?"). It waits on stage 2a's launcher, the S1
+queue, and the H5a waiter and job. All of these were running or waiting at arming time.

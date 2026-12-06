@@ -1068,3 +1068,45 @@ def test_factorwise_ddp_path_executes_with_the_same_accumulation_contract(
         assert torch.isfinite(model.composition_model.weight).all()
     finally:
         torch.distributed.destroy_process_group()
+
+
+def test_ending_a_phase_early_moves_to_the_next_phase_boundary() -> None:
+    """Opt-in early stopping (review 2026-12-06, H4): the cursor jumps to the next
+    phase's first epoch, empty phases are skipped, and that phase's factor trains next."""
+
+    model = TinyFactorModel()
+    trainer = ScalableTrainer(
+        model, _optimizer(model), StagedTrainingSchedule(3, 0, 4), config=TrainerConfig()
+    )
+    batch = _batch((1.0, 2.0))
+    with pytest.raises(DomainError, match="at least one epoch"):
+        trainer.end_phase_early()
+    trainer.train_epoch((batch,), _objective)
+    steps = trainer.cursor.optimizer_step
+    assert trainer.end_phase_early() is TrainingPhase.GEOMETRY
+    assert trainer.cursor == TrainerCursor(epoch=3, microbatch=0, optimizer_step=steps)
+    assert trainer.phase_epoch == 0
+    before = {name: value.detach().clone() for name, value in model.named_parameters()}
+    report = trainer.train_epoch((batch,), _objective)
+    assert report.phase is TrainingPhase.GEOMETRY and report.epoch == 3
+    changed = {
+        name
+        for name, value in model.named_parameters()
+        if not torch.equal(value.detach(), before[name])
+    }
+    assert changed == {"geometry_field.weight"}
+    assert trainer.end_phase_early() is None
+    assert trainer.cursor.epoch == trainer.schedule.total_epochs
+    with pytest.raises(DomainError, match="complete"):
+        trainer.end_phase_early()
+
+
+def test_a_phase_cannot_end_inside_an_epoch() -> None:
+    model = TinyFactorModel()
+    trainer = ScalableTrainer(
+        model, _optimizer(model), StagedTrainingSchedule(2, 1, 1), config=TrainerConfig()
+    )
+    trainer.train_epoch((_batch((1.0,)),), _objective)
+    trainer.train_window((_batch((1.0,)),), _objective)
+    with pytest.raises(DomainError, match="epoch boundary"):
+        trainer.end_phase_early()
