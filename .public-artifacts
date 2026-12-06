@@ -35,6 +35,7 @@ artifacts/mp20_pilot_2026-09-25/preprocessing512_v6.json
 artifacts/mp20_results_2026-12-04/by_size.json
 artifacts/mp20_results_2026-12-04/by_size.py
 artifacts/mp20_results_2026-12-04/d4_result.json
+artifacts/mp20_results_2026-12-04/stage2a_result.json
 artifacts/peer_review_2026-10-19/verify_b3_mutations.py
 artifacts/peer_review_2026-10-19/verify_full_normalizer_all_groups.py
 artifacts/peer_review_2026-10-19/verify_reference_law_all_groups.py

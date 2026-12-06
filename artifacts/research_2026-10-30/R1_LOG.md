@@ -5258,3 +5258,24 @@ Step 3 build record (2026-12-06). Folder `<cluster-root>/crystalatlas-step3-2026
 `c3_wait.sh` armed 11:25:25 UTC (owner, 2026-12-06: "Yes, arm it", in answer to "Arm C3 to start
 automatically once stage 2a, S1 and H5a are done?"). It waits on stage 2a's launcher, the S1
 queue, and the H5a waiter and job. All of these were running or waiting at arming time.
+
+Stage 2a result (read 2026-12-06 14:50 UTC; run 00:06-12:22 UTC, launcher exit 0). Arm G, full
+MP-20 test set, one i.i.d. selector draw per formula (the first of two `iid-v1` candidates),
+pymatgen StructureMatcher (stol 0.5, ltol 0.3, angle_tol 10), `cdvae-structural` validity,
+denominator 9 046 per track (243 rows not attempted are misses). 17 606 attempts, 0 pymatgen
+errors. Summary: `artifacts/mp20_results_2026-12-04/stage2a_result.json` (from the scorer's output,
+sha256 `88a3877f01e5...`).
+
+| track | match@1 | registered point, 80 % interval | read | mean RMS of matches | match@2 (descriptive) |
+|---|---|---|---|---|---|
+| primitive-count | 0.295 (2 667) | 0.35 (updated 0.33), 0.22-0.48 | inside | 0.098 | 0.381 |
+| reduced-formula | 0.244 (2 211) | 0.25, 0.15-0.38 | inside | 0.086 | 0.318 |
+
+Both predictions hold: each value is inside its registered interval. The primitive-count value is
+below both registered points (0.35, and the 0.33 update), so the i.i.d. draw was less often right
+than the updated ratio to stage 1's top-class first candidate (0.397) predicted: 0.295/0.397 = 0.74,
+between the validation ratio (about 0.6) and 1. Against the published match@1 values (not rerun:
+DiffCSP 0.515, FlowMM 0.614, CrystalFlow 0.620, MaskGXT 0.738) CrystalAtlas is 22 to 44 points
+lower; the one-attempt gap is about twice the 20-attempt gap (9 to 15 points). The certified
+matcher gives 0.270 and 0.227 (descriptive). The paired table against stage 1's first candidate,
+registered as descriptive, is not computed yet.

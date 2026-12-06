@@ -39,11 +39,14 @@ Measured on 2026-12-04, scored with the standard protocol:
 |---|---|---|---|---|
 | match rate, 20 attempts | **68.8 %** | 77.9 % | 78.3 % | 83.6 % |
 | RMS of the best match, 20 attempts | 0.112 | 0.049 | 0.058 | – |
+| match rate, 1 attempt | **29.5 %** | 51.5 % | 62.0 % | – |
 
-The other columns are their published values; we have not rerun them. CrystalAtlas is
-9 to 15 percentage points lower in match rate. Its matched structures are about twice as far from the
-target. The first of its 20 candidates matches 39.7 % of the time. This is not the standard
-one-attempt match rate, which is being measured now.
+The other columns are their published values; we have not rerun them. With 20 attempts
+CrystalAtlas is 9 to 15 percentage points lower in match rate, and its matched structures are
+about twice as far from the target. With one attempt (one random draw per formula, measured
+on 2026-12-06) the gap is larger: 29.5 % against 51.5 % for DiffCSP and 62.0 % for
+CrystalFlow. The model's best-ranked candidate does better than a random draw: the first of
+its 20 ranked candidates matches 39.7 % of the time.
 
 **By size of the primitive cell**, where the gap really is:
 
@@ -66,7 +69,8 @@ plan are in
 [`artifacts/peer_review_2026-12-06/REVIEW.md`](artifacts/peer_review_2026-12-06/REVIEW.md).
 The size table is computed by
 [`artifacts/mp20_results_2026-12-04/by_size.py`](artifacts/mp20_results_2026-12-04/by_size.py)
-from the scorer's per-row results.
+from the scorer's per-row results; the one-attempt result is in
+[`stage2a_result.json`](artifacts/mp20_results_2026-12-04/stage2a_result.json).
 
 ## How it works
 
