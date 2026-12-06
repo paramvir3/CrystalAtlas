@@ -1,0 +1,245 @@
+{
+ "what": "Stage 2a: one i.i.d. selector draw per formula (first of two iid-v1 candidates), arm G, full MP-20 test set; summary of the pymatgen scorer output",
+ "measured": "2026-12-06 (run 00:06-12:22 UTC)",
+ "source": {
+  "file": "stage2iid_arm-G.pymatgen.json",
+  "sha256": "88a3877f01e59232ebed18035a6b58520fc4ede30c703e286a21cc9575d43b95"
+ },
+ "registration": "artifacts/research_2026-10-30/R1_LOG.md, stage 2a (2026-12-05)",
+ "schema": "crystalatlas.benchmark-csp-scores-pymatgen.v1",
+ "matcher": {
+  "angle_tol": 10.0,
+  "argument_order": "generated attempt first, target second",
+  "class": "pymatgen StructureMatcher",
+  "ltol": 0.3,
+  "other_arguments": "defaults",
+  "stol": 0.5
+ },
+ "software": {
+  "numpy": "2.5.5",
+  "pymatgen": "2026.10.24",
+  "pymatgen-core": "2026.10.31",
+  "python": "3.12.3",
+  "spglib": "2.8.0"
+ },
+ "tracks": {
+  "primitive-count": {
+   "population": 9046,
+   "cases_present": 8803,
+   "missing_population_members": 243,
+   "attempt_counts": {
+    "attempts": 17606,
+    "cdvae_structural_valid": 16977,
+    "decoded": 17568,
+    "harness_valid": 17540
+   },
+   "k": [
+    1,
+    2
+   ],
+   "pymatgen_errors": {
+    "count": 0,
+    "messages": []
+   },
+   "metrics": {
+    "cdvae-structural": {
+     "certified": {
+      "at_1": {
+       "matches": 2439,
+       "matches_without_rms": 0,
+       "mean_rms": 0.06327114924811655,
+       "rate": 0.2696219323457882
+      },
+      "at_2": {
+       "matches": 3080,
+       "matches_without_rms": 0,
+       "mean_rms": 0.06680996776368048,
+       "rate": 0.3404819809860712
+      }
+     },
+     "pymatgen": {
+      "at_1": {
+       "matches": 2667,
+       "matches_without_rms": 0,
+       "mean_rms": 0.09810895378698084,
+       "rate": 0.29482644262657526
+      },
+      "at_2": {
+       "matches": 3446,
+       "matches_without_rms": 0,
+       "mean_rms": 0.10715565499427648,
+       "rate": 0.38094185275259784
+      }
+     },
+     "pymatgen-proper": {
+      "at_1": {
+       "matches": 2662,
+       "matches_without_rms": 0,
+       "mean_rms": 0.09747483090572243,
+       "rate": 0.29427371213796155
+      },
+      "at_2": {
+       "matches": 3434,
+       "matches_without_rms": 0,
+       "mean_rms": 0.10625562243445238,
+       "rate": 0.37961529957992485
+      }
+     }
+    },
+    "harness": {
+     "certified": {
+      "at_1": {
+       "matches": 2440,
+       "matches_without_rms": 0,
+       "mean_rms": 0.06337556064064283,
+       "rate": 0.26973247844351095
+      },
+      "at_2": {
+       "matches": 3081,
+       "matches_without_rms": 0,
+       "mean_rms": 0.06686965619434411,
+       "rate": 0.34059252708379395
+      }
+     },
+     "pymatgen": {
+      "at_1": {
+       "matches": 2675,
+       "matches_without_rms": 0,
+       "mean_rms": 0.09906948856342954,
+       "rate": 0.2957108114083573
+      },
+      "at_2": {
+       "matches": 3457,
+       "matches_without_rms": 0,
+       "mean_rms": 0.10815056938174528,
+       "rate": 0.3821578598275481
+      }
+     },
+     "pymatgen-proper": {
+      "at_1": {
+       "matches": 2670,
+       "matches_without_rms": 0,
+       "mean_rms": 0.09843906443008582,
+       "rate": 0.29515808091974355
+      },
+      "at_2": {
+       "matches": 3445,
+       "matches_without_rms": 0,
+       "mean_rms": 0.10726865460944854,
+       "rate": 0.3808313066548751
+      }
+     }
+    }
+   }
+  },
+  "reduced-formula": {
+   "population": 9046,
+   "cases_present": 8803,
+   "missing_population_members": 243,
+   "attempt_counts": {
+    "attempts": 17606,
+    "cdvae_structural_valid": 17021,
+    "decoded": 17568,
+    "harness_valid": 17541
+   },
+   "k": [
+    1,
+    2
+   ],
+   "pymatgen_errors": {
+    "count": 0,
+    "messages": []
+   },
+   "metrics": {
+    "cdvae-structural": {
+     "certified": {
+      "at_1": {
+       "matches": 2049,
+       "matches_without_rms": 0,
+       "mean_rms": 0.058137536377752215,
+       "rate": 0.22650895423391554
+      },
+      "at_2": {
+       "matches": 2623,
+       "matches_without_rms": 0,
+       "mean_rms": 0.0610329226048763,
+       "rate": 0.2899624143267743
+      }
+     },
+     "pymatgen": {
+      "at_1": {
+       "matches": 2211,
+       "matches_without_rms": 0,
+       "mean_rms": 0.08621743279171651,
+       "rate": 0.2444174220650011
+      },
+      "at_2": {
+       "matches": 2879,
+       "matches_without_rms": 0,
+       "mean_rms": 0.09386899288205637,
+       "rate": 0.31826221534379834
+      }
+     },
+     "pymatgen-proper": {
+      "at_1": {
+       "matches": 2206,
+       "matches_without_rms": 0,
+       "mean_rms": 0.0854023874635834,
+       "rate": 0.24386469157638735
+      },
+      "at_2": {
+       "matches": 2866,
+       "matches_without_rms": 0,
+       "mean_rms": 0.0925883027557694,
+       "rate": 0.31682511607340264
+      }
+     }
+    },
+    "harness": {
+     "certified": {
+      "at_1": {
+       "matches": 2050,
+       "matches_without_rms": 0,
+       "mean_rms": 0.058264315602451974,
+       "rate": 0.2266195003316383
+      },
+      "at_2": {
+       "matches": 2624,
+       "matches_without_rms": 0,
+       "mean_rms": 0.06113193807192371,
+       "rate": 0.29007296042449704
+      }
+     },
+     "pymatgen": {
+      "at_1": {
+       "matches": 2217,
+       "matches_without_rms": 0,
+       "mean_rms": 0.08708338832463383,
+       "rate": 0.2450806986513376
+      },
+      "at_2": {
+       "matches": 2889,
+       "matches_without_rms": 0,
+       "mean_rms": 0.09494740124285586,
+       "rate": 0.31936767632102586
+      }
+     },
+     "pymatgen-proper": {
+      "at_1": {
+       "matches": 2212,
+       "matches_without_rms": 0,
+       "mean_rms": 0.08627251119253751,
+       "rate": 0.24452796816272385
+      },
+      "at_2": {
+       "matches": 2876,
+       "matches_without_rms": 0,
+       "mean_rms": 0.09369014736732599,
+       "rate": 0.3179305770506301
+      }
+     }
+    }
+   }
+  }
+ }
+}
