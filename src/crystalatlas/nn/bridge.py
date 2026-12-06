@@ -9,6 +9,7 @@ lattices, and the advertised-slot Jacobian remain differentiable functions of
 from __future__ import annotations
 
 import math
+import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -130,6 +131,73 @@ class _LoewnerSpectralMap(torch.autograd.Function):
         return 0.5 * (gradient + gradient.transpose(-1, -2)), None, None
 
 
+class _LoewnerSpectralMapRows(torch.autograd.Function):
+    """:class:`_LoewnerSpectralMap` for ``algebra[B, 3, 3]`` with per-row bounds ``[B]``.
+
+    The same formulas, operation for operation, with ``lower`` and ``upper`` broadcast over
+    each row's spectrum, so rows of covers with different Loewner bounds are one batched
+    call.  The only change of order is ``ln c`` taken by ``torch.log`` of the row values
+    instead of ``math.log`` of the scalar, so a row equals the scalar map to rounding.
+    """
+
+    @staticmethod
+    def forward(  # type: ignore[override]
+        ctx: Any, algebra: Tensor, lower: Tensor, upper: Tensor
+    ) -> tuple[Tensor, Tensor]:
+        low, high = lower[:, None], upper[:, None]
+        log_mobius = torch.log((high - 1.0) / (1.0 - low))
+        eigenvalues, vectors = torch.linalg.eigh(0.5 * (algebra + algebra.transpose(-1, -2)))
+        shifted = eigenvalues - log_mobius
+        weights = low + (high - low) * 0.5 * (1.0 + torch.tanh(0.5 * shifted))
+        whitened = (vectors * weights[..., None, :]) @ vectors.transpose(-1, -2)
+        logarithm = (vectors * torch.log(weights)[..., None, :]) @ vectors.transpose(-1, -2)
+        ctx.save_for_backward(
+            eigenvalues, vectors, weights, shifted, (upper - lower)[:, None, None]
+        )
+        return (
+            0.5 * (whitened + whitened.transpose(-1, -2)),
+            0.5 * (logarithm + logarithm.transpose(-1, -2)),
+        )
+
+    @staticmethod
+    def backward(  # type: ignore[override]
+        ctx: Any, grad_whitened: Tensor, grad_logarithm: Tensor
+    ) -> tuple[Tensor, None, None]:
+        if torch.is_grad_enabled():
+            raise RuntimeError(
+                "the loewner-v2 chart provides first derivatives only; second "
+                "derivatives (create_graph=True) through it are not implemented"
+            )
+        eigenvalues, vectors, weights, shifted, span = ctx.saved_tensors
+        divided_w = _loewner_divided_differences(shifted, span)  # type: ignore[arg-type]
+        gap = eigenvalues[..., :, None] - eigenvalues[..., None, :]
+        ratio = divided_w * gap / weights[..., None, :]
+        tiny = ratio.abs() < 1.0e-8
+        safe_ratio = torch.where(tiny, torch.ones_like(ratio), ratio)
+        log1p_ratio = torch.where(
+            tiny, 1.0 - ratio / 2.0 + ratio * ratio / 3.0, torch.log1p(safe_ratio) / safe_ratio
+        )
+        divided_log = divided_w / weights[..., None, :] * log1p_ratio
+        divided_log = 0.5 * (divided_log + divided_log.transpose(-1, -2))
+        rotated_w = vectors.transpose(-1, -2) @ grad_whitened @ vectors
+        rotated_log = vectors.transpose(-1, -2) @ grad_logarithm @ vectors
+        gradient = vectors @ (divided_w * rotated_w + divided_log * rotated_log) @ (
+            vectors.transpose(-1, -2)
+        )
+        return 0.5 * (gradient + gradient.transpose(-1, -2)), None, None
+
+
+def loewner_whitened_metric_rows(
+    algebra: Tensor, lower: Tensor, upper: Tensor
+) -> tuple[Tensor, Tensor]:
+    """:func:`loewner_whitened_metric` of ``algebra[B, 3, 3]`` with per-row bounds ``[B]``."""
+
+    if algebra.ndim != 3 or lower.shape != (algebra.shape[0],) or upper.shape != lower.shape:
+        raise ValueError("per-row Loewner bounds need algebra[B, 3, 3], lower[B] and upper[B]")
+    result: tuple[Tensor, Tensor] = _LoewnerSpectralMapRows.apply(algebra, lower, upper)
+    return result
+
+
 def loewner_whitened_metric(
     algebra: Tensor, lower: float, upper: float
 ) -> tuple[Tensor, Tensor]:
@@ -142,6 +210,8 @@ def loewner_whitened_metric(
 
 
 EXPANSION_CELLS: tuple[str, ...] = ("conventional-v1", "primitive-v2")
+PADDED_CHART_ROWS: tuple[str, ...] = ("per-chart-v1", "per-row-v1")
+"""How :class:`PaddedCoverPlan` groups its ``loewner-v2`` rows (see the class)."""
 
 
 def _primitive_coset_representatives(
@@ -915,6 +985,13 @@ class PaddedCoverPlan:
 
     Values equal the per-record :meth:`TorchCoverGeometry.forward` to rounding
     (``tests/test_mixed_sampler.py``).
+
+    ``chart_rows`` (:data:`PADDED_CHART_ROWS`) says how ``loewner-v2`` rows are grouped.
+    ``per-chart-v1`` (the default) makes one call per distinct ``(lower, upper)``; the bounds
+    are per cover, so a mixed training batch has dozens of such groups.  ``per-row-v1``
+    (2026-12-01, opt-in) makes one call for every ``loewner-v2`` row, with the bounds as
+    per-row tensors (:func:`loewner_whitened_metric_rows`), equal to ``per-chart-v1`` to
+    rounding (``tests/test_batched_v4_expansion.py``).
     """
 
     def __init__(
@@ -923,7 +1000,10 @@ class PaddedCoverPlan:
         *,
         dtype: torch.dtype,
         device: torch.device,
+        chart_rows: str = "per-chart-v1",
     ) -> None:
+        if chart_rows not in PADDED_CHART_ROWS:
+            raise ValueError(f"chart_rows must be one of {PADDED_CHART_ROWS}")
         if len(bridges) == 0:
             raise ValueError("a padded cover plan needs at least one bridge")
         if any(not isinstance(bridge, TorchCoverGeometry) for bridge in bridges):
@@ -993,11 +1073,21 @@ class PaddedCoverPlan:
                 basis,
             ).to(dtype=dtype)
             key: tuple[object, ...] = (
-                ("loewner-v2", bridge.loewner_lower, bridge.loewner_upper)
+                ("loewner-v2-rows",)
+                if bridge.chart_kind == "loewner-v2" and chart_rows == "per-row-v1"
+                else ("loewner-v2", bridge.loewner_lower, bridge.loewner_upper)
                 if bridge.chart_kind == "loewner-v2"
                 else ("ball-v1", bridge.metric_bound)
             )
             charts.setdefault(key, []).append(b)
+        # Per-row Loewner bounds (nan on ball-v1 rows, which never read them).
+        self._loewner_lower = torch.tensor(
+            [bridge.loewner_lower if bridge.chart_kind == "loewner-v2" else math.nan
+             for bridge in bridges], dtype=torch.float64, device=device)
+        self._loewner_upper = torch.tensor(
+            [bridge.loewner_upper if bridge.chart_kind == "loewner-v2" else math.nan
+             for bridge in bridges], dtype=torch.float64, device=device)
+        self.chart_rows = chart_rows
         self.atom_mask = mask
         self.atomic_numbers = numbers
         self.atom_features = features
@@ -1032,11 +1122,20 @@ class PaddedCoverPlan:
 
         sqrt_reference = self._sqrt_reference
         invariant_basis = self._invariant_basis
+        lower_rows, upper_rows = self._loewner_lower, self._loewner_upper
         if rows is not None:
             z = z[rows]
             sqrt_reference = sqrt_reference[rows]
             invariant_basis = invariant_basis[rows]
-        if key[0] == "loewner-v2":
+            lower_rows, upper_rows = lower_rows[rows], upper_rows[rows]
+        if key[0] == "loewner-v2-rows":
+            latent_algebra = torch.einsum("bi,bijk->bjk", z, invariant_basis)
+            whitened, logarithm = loewner_whitened_metric_rows(
+                latent_algebra, lower_rows, upper_rows
+            )
+            bounded = torch.einsum("bjk,bijk->bi", logarithm, invariant_basis)
+            metric = sqrt_reference @ whitened @ sqrt_reference
+        elif key[0] == "loewner-v2":
             _, lower, upper = key
             if not isinstance(lower, float) or not isinstance(upper, float):
                 raise RuntimeError("invalid immutable Loewner chart metadata")
@@ -1052,6 +1151,69 @@ class PaddedCoverPlan:
             algebra = torch.einsum("bi,bijk->bjk", bounded, invariant_basis)
             metric = sqrt_reference @ torch.matrix_exp(algebra) @ sqrt_reference
         return bounded, 0.5 * (metric + metric.transpose(-1, -2))
+
+    @property
+    def closed_form_pullback(self) -> bool:
+        """Whether every chart is ``loewner-v2``, whose pullback has a closed form."""
+
+        return all(key[0] in ("loewner-v2", "loewner-v2-rows") for key, _ in self._charts)
+
+    def lattice_pullback_metric(self, z: Tensor) -> Tensor:
+        """Detached padded current-state lattice metrics ``H[B, Z, Z]`` (2026-12-01).
+
+        Row ``b`` holds :meth:`TorchCoverGeometry.lattice_pullback_metric` of
+        ``z[b, :d_b]`` in its leading ``d_b x d_b`` block and the identity on the
+        padded slots, as the padded CFM objective lays it out.  The closed form of
+        :meth:`TorchCoverGeometry._loewner_pullback_metric` is evaluated for the whole
+        batch with each row's own invariant basis; the zero basis matrices of the padded
+        slots add nothing to the chart algebra and give zero rows and columns, which the
+        identity then fills.  Equal to the per-record metrics to rounding.  Only
+        ``loewner-v2`` charts have the closed form (:attr:`closed_form_pullback`).
+        """
+
+        if not self.closed_form_pullback:
+            raise DomainError("the padded pullback metric needs loewner-v2 charts")
+        if z.shape != (self.batch, self.lattice_width):
+            raise ValueError("z must have shape [B, widest lattice dimension]")
+        if z.dtype != self.dtype or z.device != self.device:
+            raise ValueError("z must use the plan's master dtype and device")
+        with torch.no_grad(), torch.autocast(device_type=self.device.type, enabled=False):
+            columns = self._lattice_columns.to(dtype=torch.float64)
+            chart_z = z.detach().to(dtype=torch.float64) * columns
+            pullback = chart_z.new_zeros(self.batch, self.lattice_width, self.lattice_width)
+            for key, rows in self._charts:
+                lower: float | Tensor
+                upper: float | Tensor
+                if key[0] == "loewner-v2-rows":
+                    lower, upper = self._loewner_lower, self._loewner_upper
+                    if rows is not None:
+                        lower, upper = lower[rows], upper[rows]
+                    log_mobius: float | Tensor = torch.log(
+                        (upper[:, None] - 1.0) / (1.0 - lower[:, None])
+                    )
+                    span: float | Tensor = (upper - lower)[:, None, None]
+                    lower, upper = lower[:, None], upper[:, None]
+                else:
+                    _, lower, upper = key
+                    if not isinstance(lower, float) or not isinstance(upper, float):
+                        raise RuntimeError("invalid immutable Loewner chart metadata")
+                    log_mobius = math.log((upper - 1.0) / (1.0 - lower))
+                    span = upper - lower
+                basis = self._invariant_basis if rows is None else self._invariant_basis[rows]
+                values = chart_z if rows is None else chart_z[rows]
+                algebra = torch.einsum("bi,bijk->bjk", values, basis)
+                symmetric = 0.5 * (algebra + algebra.transpose(-1, -2))
+                eigenvalues, vectors = torch.linalg.eigh(symmetric)
+                shifted = eigenvalues - log_mobius
+                weights = lower + (upper - lower) * 0.5 * (1.0 + torch.tanh(0.5 * shifted))
+                gamma = _loewner_divided_differences(shifted, span)  # type: ignore[arg-type]
+                rotated = torch.einsum("bpa,bipq,bqc->biac", vectors, basis, vectors)
+                kernel = gamma * gamma / (weights[:, :, None] * weights[:, None, :])
+                chart = torch.einsum("bac,biac,bjac->bij", kernel, rotated, rotated)
+                chart = 0.5 * (chart + chart.transpose(-1, -2))
+                pullback = chart if rows is None else pullback.index_copy(0, rows, chart)
+            pullback = pullback + torch.diag_embed(1.0 - columns)
+            return pullback.to(dtype=self.dtype)
 
     def expand(self, z: Tensor, eta: Tensor) -> PaddedCoverExpansion:
         """Expand padded states ``z[B, Z]`` and ``eta[B, E]`` of the plan's covers.
@@ -1119,6 +1281,56 @@ def lattice_pullback_metrics(
     groups: dict[int, list[int]] = {}
     for index, bridge in enumerate(bridges):
         groups.setdefault(id(bridge), []).append(index)
+    results: list[Tensor | None] = [None] * len(bridges)
+    for indices in groups.values():
+        bridge = bridges[indices[0]]
+        if len(indices) == 1:
+            results[indices[0]] = bridge.lattice_pullback_metric(z_values[indices[0]]).detach()
+            continue
+        stacked = bridge.lattice_pullback_metric_batch(
+            torch.stack([z_values[index].detach() for index in indices])
+        )
+        for row, index in enumerate(indices):
+            results[index] = stacked[row]
+    return tuple(item for item in results if item is not None)
+
+
+_CHART_KEYS: weakref.WeakKeyDictionary[TorchCoverGeometry, tuple[object, ...]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _chart_key(bridge: TorchCoverGeometry) -> tuple[object, ...]:
+    """What the closed-form pullback metric depends on, read once per bridge."""
+
+    key = _CHART_KEYS.get(bridge)
+    if key is None:
+        if bridge.chart_kind != "loewner-v2":
+            key = ("bridge", id(bridge))
+        else:
+            basis = bridge.invariant_basis.detach().to(device="cpu", dtype=torch.float64)
+            key = ("loewner-v2", bridge.loewner_lower, bridge.loewner_upper,
+                   tuple(basis.shape), basis.numpy().tobytes())
+        _CHART_KEYS[bridge] = key
+    return key
+
+
+def lattice_pullback_metrics_by_chart(
+    bridges: Sequence[TorchCoverGeometry], z_values: Sequence[Tensor]
+) -> tuple[Tensor, ...]:
+    """:func:`lattice_pullback_metrics` batched per lattice chart, not per bridge.
+
+    The ``loewner-v2`` closed form depends only on the chart's invariant basis and
+    Loewner bounds, so the records of different covers that share a chart are one
+    batched call (``geometry_path_batching="batched-v1"``); ``ball-v1`` keeps one
+    call per record.  Equal to :func:`lattice_pullback_metrics` to rounding.
+    """
+
+    if len(bridges) != len(z_values):
+        raise ValueError("one z per bridge is required")
+    groups: dict[tuple[object, ...], list[int]] = {}
+    for index, bridge in enumerate(bridges):
+        groups.setdefault(_chart_key(bridge), []).append(index)
     results: list[Tensor | None] = [None] * len(bridges)
     for indices in groups.values():
         bridge = bridges[indices[0]]
@@ -1258,6 +1470,7 @@ __all__ = [
     "intrinsic_noise_covariance",
     "intrinsic_noise_transform",
     "PaddedCoverExpansion",
+    "PADDED_CHART_ROWS",
     "PaddedCoverPlan",
     "PaddedExpandedGeometry",
     "expand_padded",

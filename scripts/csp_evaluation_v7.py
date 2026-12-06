@@ -63,6 +63,12 @@ The target is the stored canonical record of the dataset (symmetrized by the
 compilation policy), decoded through the model layout; it is read by the
 matcher only.  This is a bounded research measurement on a small corpus, not a
 benchmark claim.
+
+Opt-in export: ``export`` receives, for every newly computed case and before the
+case is returned, the record of ``crystalatlas.csp_structure_export`` (every
+attempt's decoded primitive cell, its validity and certified decision, and the
+target's payload cell), for scoring with pymatgen outside this environment.
+Without ``export`` nothing is computed or written differently.
 """
 
 from __future__ import annotations
@@ -76,9 +82,18 @@ from dataclasses import dataclass
 import numpy as np
 
 from crystalatlas.composition import Composition
+from crystalatlas.csp_protocol import (
+    CSP_COVER_PROTOCOLS,
+    DEFAULT_CSP_COVER_PROTOCOL,
+    IID_V1,
+    TopClassAllocation,
+    allocate_top_class_covers,
+)
+from crystalatlas.csp_structure_export import csp_case_record
 from crystalatlas.errors import DomainError, InvariantViolation, RecoverableGenerationError
 from crystalatlas.geometry import ContinuousCover, ContinuousGeometry
 from crystalatlas.learned import LearnedCrystalGenerator
+from crystalatlas.nn.cover_sampling import NeuralCoverSample
 from crystalatlas.nn.field import TangentRankError
 from crystalatlas.periodic import (
     minimum_periodic_pair_distance,
@@ -94,7 +109,7 @@ from crystalatlas.physical_matching import (
 )
 from crystalatlas.pipeline import GenerationMode, GenerationRequest
 
-SCHEMA = "crystalatlas.research-v7-csp.v3"
+SCHEMA = "crystalatlas.research-v7-csp.v4"
 TRACKS = ("reduced-formula", "primitive-count")
 RULES = ("first", "map", "consensus")
 STRUCTURAL_VALIDITY_DISTANCE_ANGSTROM = 0.5
@@ -292,6 +307,12 @@ def mutual_equivalence(
     return relation
 
 
+def _skipped(selected: bool) -> dict[str, bool]:
+    """The marker a skipped selection rule carries (none when the rule runs)."""
+
+    return {} if selected else {"skipped": True}
+
+
 def _selection(attempt: int | None, match: Sequence[bool], rms: Mapping[int, float]):  # type: ignore[no-untyped-def]
     if attempt is None:
         return {"attempt": None, "match": False, "rms": None}
@@ -306,11 +327,37 @@ def evaluate_case(
     candidates: int,
     seed: int,
     likelihood_steps: int | None = None,
+    cover_samples: Sequence[NeuralCoverSample] | None = None,
+    select_map: bool = True,
+    select_consensus: bool = True,
+    cover_protocol: str | None = None,
+    allocation: TopClassAllocation | None = None,
+    export: Callable[[Mapping[str, object]], None] | None = None,
 ) -> dict[str, object]:
-    """Draw the attempts of one target on one track and apply every selection rule."""
+    """Draw the attempts of one target on one track and apply every selection rule.
+
+    ``cover_protocol`` chooses the attempts' covers (``crystalatlas.csp_protocol``):
+    ``top-classes-v1``, the default since the owner's decision of 2026-11-24 (exact
+    top-K classes, greedy allocation with ``allocation``), or ``iid-v1`` (i.i.d.
+    selector draws, the protocol of every CSP result before schema v4).
+    ``cover_samples`` gives the covers directly instead (protocol ``given-covers``,
+    review 2026-11-20 M6) and excludes ``cover_protocol``; every other random stream
+    of the request is kept.  ``select_map=False`` skips the MAP rule, whose backward
+    likelihood integration is the costliest step: its entry then selects nothing
+    and records ``"skipped": True``; ``select_consensus=False`` skips the consensus rule the
+    same way (its pairwise matching is the second costliest step).  ``export`` (opt-in)
+    receives the case's structure record (``csp_case_record``) once the case is complete.
+    """
 
     if track not in TRACKS:
         raise DomainError(f"track must be one of {TRACKS}")
+    if cover_samples is not None and cover_protocol is not None:
+        raise DomainError("cover_samples and cover_protocol exclude each other")
+    name = "given-covers" if cover_samples is not None else (
+        cover_protocol or DEFAULT_CSP_COVER_PROTOCOL
+    )
+    if name != "given-covers" and name not in CSP_COVER_PROTOCOLS:
+        raise DomainError(f"cover_protocol must be one of {CSP_COVER_PROTOCOLS}")
     count = target.primitive_atoms if track == "primitive-count" else None
     request = GenerationRequest(
         mode=GenerationMode.CSP,
@@ -331,12 +378,30 @@ def evaluate_case(
         "primitive_atom_count": count,
         "seed": seed,
         "attempts": candidates,
+        "cover_protocol": name,
+        "allocation": None,
     }
     seconds: dict[str, float] = {}
     clock = time.perf_counter
     started = clock()
     try:
-        traces = generator.sample(request)
+        if name == IID_V1:
+            traces = generator.sample(request)
+        elif name == "given-covers":
+            traces = generator.sample_given_covers(request, cover_samples)  # type: ignore[arg-type]
+        else:
+            allocated = allocate_top_class_covers(generator, request, allocation)
+            seconds["classes"] = clock() - started
+            case["allocation"] = {
+                "attempts_per_class": list(allocated.allocation),
+                "class_log_masses": list(allocated.class_log_masses),
+                "attempt_class_ranks": list(allocated.class_ranks),
+                "attempt_members": list(allocated.members),
+                "certified": allocated.certified,
+                "covers_examined": allocated.covers_examined,
+            }
+            started = clock()
+            traces = generator.sample_given_covers(request, allocated.cover_samples)
     except InvariantViolation as exc:
         # The cover sampler found no admissible table for the request.  Every
         # attempt of the case is a miss; the message is kept and summarized.
@@ -347,8 +412,8 @@ def evaluate_case(
             matches=[],
             match_count=0,
             first=_selection(None, (), {}),
-            map={**_selection(None, (), {}), "error": None},
-            consensus={**_selection(None, (), {}), "votes": None},
+            map={**_selection(None, (), {}), "error": None, **_skipped(select_map)},
+            consensus={**_selection(None, (), {}), "votes": None, **_skipped(select_consensus)},
             best_rms=None,
             distinct_tables=0,
             target_table_valid=0,
@@ -356,8 +421,20 @@ def evaluate_case(
             shortest_distances=[None] * candidates,
             structurally_valid=0,
             encode_errors=[],
-            seconds={"sample": round(clock() - started, 2)},
+            seconds={**{key: round(value, 2) for key, value in seconds.items()},
+                     "sample": round(clock() - started, 2)},
         )
+        if export is not None:
+            export(
+                csp_case_record(
+                    case,
+                    target_payload=target.payload,
+                    cells=[None] * candidates,
+                    failures=["request"] * candidates,
+                    certified_match=[False] * candidates,
+                    certified_rms={},
+                )
+            )
         return case
     seconds["sample"] = clock() - started
     if len(traces) != candidates:
@@ -368,12 +445,14 @@ def evaluate_case(
     stages: dict[str, int] = {}
     shortest: list[float | None] = []
     encode_errors: set[str] = set()
+    failures: list[str | None] = []
     for trace in traces:
         if not trace.succeeded:
             stage = str(trace.failed_stage)
             stages[stage] = stages.get(stage, 0) + 1
             payloads.append(None)
             shortest.append(None)
+            failures.append(stage)
             continue
         physical = trace.sample.physical_primitive
         shortest.append(
@@ -404,6 +483,7 @@ def evaluate_case(
         if failure is not None:
             stages[failure] = stages.get(failure, 0) + 1
         payloads.append(payload)
+        failures.append(failure)
     valid = [index for index, payload in enumerate(payloads) if payload is not None]
     match = [
         payload is not None and bool(physical_structure_match(payload, target.payload))
@@ -421,7 +501,9 @@ def evaluate_case(
     started = clock()
     map_attempt = None
     map_detail: dict[str, object] = {"error": None}
-    if valid:
+    if not select_map:
+        map_detail["skipped"] = True
+    elif valid:
         try:
             chosen = generator.select_map_sample(
                 [traces[index].sample for index in valid], num_steps=likelihood_steps
@@ -440,7 +522,7 @@ def evaluate_case(
     started = clock()
     consensus_attempt = None
     votes = None
-    if valid:
+    if valid and select_consensus:
         chosen_index, tally = consensus_selection(
             mutual_equivalence([payloads[index] for index in valid])  # type: ignore[misc]
         )
@@ -459,7 +541,10 @@ def evaluate_case(
         match_count=int(sum(match)),
         first=_selection(0, match, rms),
         map={**_selection(map_attempt, match, rms), **map_detail},
-        consensus={**_selection(consensus_attempt, match, rms), "votes": votes},
+        consensus={
+            **_selection(consensus_attempt, match, rms), "votes": votes,
+            **_skipped(select_consensus),
+        },
         best_rms=min(rms.values()) if rms else None,
         distinct_tables=len(set(tables)),
         target_table_valid=len(on_target),
@@ -472,6 +557,22 @@ def evaluate_case(
         encode_errors=sorted(encode_errors),
         seconds={name: round(value, 2) for name, value in seconds.items()},
     )
+    if export is not None:
+        export(
+            csp_case_record(
+                case,
+                target_payload=target.payload,
+                cells=[
+                    trace.sample.physical_primitive
+                    if trace.succeeded and trace.sample is not None
+                    else None
+                    for trace in traces
+                ],
+                failures=failures,
+                certified_match=match,
+                certified_rms=rms,
+            )
+        )
     return case
 
 
@@ -518,12 +619,25 @@ def summarize(cases: Sequence[Mapping[str, object]], *, track: str, candidates: 
     if any(case["attempts"] != candidates for case in rows):
         raise DomainError("cases of one summary must share the candidate count")
     summary: dict[str, object] = {"track": track, "cases": total, "candidates": candidates}
+    skipped = []
+    for rule in ("map", "consensus"):
+        flags = {bool(case[rule].get("skipped")) for case in rows}
+        if len(flags) > 1:
+            raise DomainError(f"the {rule} rule is skipped on some cases and not on others")
+        if flags == {True}:
+            skipped.append(rule)
     for rule in RULES:
         name = "match_at_1" if rule == "first" else f"match_{rule}"
+        if rule in skipped:
+            summary[name] = None
+            summary[f"mean_rms_{rule}"] = None
+            continue
         summary[name] = _rate(sum(bool(case[rule]["match"]) for case in rows), total)
         summary[f"mean_rms_{rule}"] = _mean(
             [case[rule]["rms"] for case in rows if case[rule]["match"]]
         )
+    if skipped:
+        summary["skipped_rules"] = sorted(skipped)
     summary["match_at_k"] = _rate(sum(case["match_count"] > 0 for case in rows), total)
     summary["mean_best_rms_at_k"] = _mean(
         [case["best_rms"] for case in rows if case["best_rms"] is not None]
@@ -566,23 +680,53 @@ def summarize(cases: Sequence[Mapping[str, object]], *, track: str, candidates: 
         {str(case["request_error"]) for case in rows if case["request_error"]}
     )
     summary["request_error_cases"] = sum(bool(case["request_error"]) for case in rows)
+    summary["uncertified_allocation_cases"] = sum(
+        bool(case.get("allocation")) and not case["allocation"]["certified"]  # type: ignore[index]
+        for case in rows
+    )
     summary["map_errors"] = sorted(
         {str(case["map"]["error"]) for case in rows if case["map"]["error"]}
     )
     summary["map_error_cases"] = sum(bool(case["map"]["error"]) for case in rows)
     summary["seconds"] = {
         name: round(math.fsum(case["seconds"].get(name, 0.0) for case in rows), 1)
-        for name in ("sample", "match", "map", "consensus")
+        for name in ("classes", "sample", "match", "map", "consensus")
     }
     return summary
 
 
-def protocol(*, candidates: int, seed: int, likelihood_steps: int | None, tracks):  # type: ignore[no-untyped-def]
+def protocol(  # type: ignore[no-untyped-def]
+    *,
+    candidates: int,
+    seed: int,
+    likelihood_steps: int | None,
+    tracks,
+    cover_protocol: str = DEFAULT_CSP_COVER_PROTOCOL,
+    allocation: TopClassAllocation | None = None,
+    skipped_rules: Sequence[str] = (),
+):
     """The declared measurement, written next to every result."""
 
+    if cover_protocol not in CSP_COVER_PROTOCOLS:
+        raise DomainError(f"cover_protocol must be one of {CSP_COVER_PROTOCOLS}")
+    covers: dict[str, object] = {"name": cover_protocol}
+    if cover_protocol != IID_V1:
+        covers.update(
+            (allocation or TopClassAllocation()).to_manifest(),
+            rule="exact top-K proper-normalizer classes of the selector (certified "
+            "unless the search budget ends); greedy allocation maximizing sum_i m_i "
+            "(1 - (1 - s)^k_i); attempt j on class plan[j], member drawn from "
+            "pi(member | class) by PCG64(SeedSequence(request seed).spawn(K)[j]"
+            ".generate_state(4)[2])",
+        )
+    if any(rule not in ("map", "consensus") for rule in skipped_rules):
+        raise DomainError("only the map and consensus rules can be skipped")
+    skips = {"skipped_rules": sorted(set(skipped_rules))} if skipped_rules else {}
     return {
+        **skips,
         "schema": SCHEMA,
         "candidates": candidates,
+        "cover_protocol": covers,
         "seed": seed,
         "case_seed": "SeedSequence([seed, *utf8(record_id)]) first uint32",
         "likelihood_steps": likelihood_steps,
@@ -623,14 +767,24 @@ def evaluate_csp(
     likelihood_steps: int | None = None,
     done: Mapping[tuple[str, str], Mapping[str, object]] | None = None,
     on_case: Callable[[Mapping[str, object]], None] | None = None,
+    cover_protocol: str = DEFAULT_CSP_COVER_PROTOCOL,
+    allocation: TopClassAllocation | None = None,
+    export: Callable[[Mapping[str, object]], None] | None = None,
+    select_map: bool = True,
+    select_consensus: bool = True,
 ) -> dict[str, object]:
     """Evaluate every target on every track; ``done`` holds cases of a resumed run.
 
-    A resumed case is reused only when its seed and candidate count equal the
-    ones this call would use; ``on_case`` receives every newly computed case.
+    A resumed case is reused only when its seed, candidate count and cover protocol
+    equal the ones this call would use; ``on_case`` receives every newly computed
+    case.  ``cover_protocol``, ``allocation`` and ``export`` are those of
+    :func:`evaluate_case`; ``export`` sees a case before ``on_case`` does and never
+    sees a resumed case.
     """
 
-    if candidates < 2:
+    if candidates < 1:
+        raise DomainError("evaluate_csp needs at least one candidate")
+    if select_consensus and candidates < 2:
         raise DomainError("the consensus rule needs at least two candidates")
     if not targets:
         raise DomainError("evaluate_csp needs at least one target")
@@ -645,7 +799,13 @@ def evaluate_csp(
                 request_seed = case_seed(seed, target.record_id)
                 previous = None if done is None else done.get((target.record_id, track))
                 if previous is not None:
-                    if previous["seed"] != request_seed or previous["attempts"] != candidates:
+                    if (
+                        previous["seed"] != request_seed
+                        or previous["attempts"] != candidates
+                        or previous.get("cover_protocol") != cover_protocol
+                        or bool(previous["map"].get("skipped")) != (not select_map)
+                        or bool(previous["consensus"].get("skipped")) != (not select_consensus)
+                    ):
                         raise DomainError("a resumed case was computed under another protocol")
                     cases.append(previous)
                     continue
@@ -656,6 +816,11 @@ def evaluate_csp(
                     candidates=candidates,
                     seed=request_seed,
                     likelihood_steps=likelihood_steps,
+                    cover_protocol=cover_protocol,
+                    allocation=allocation,
+                    export=export,
+                    select_map=select_map,
+                    select_consensus=select_consensus,
                 )
                 cases.append(case)
                 if on_case is not None:
@@ -664,13 +829,22 @@ def evaluate_csp(
         generator.model.train(was_training)
     return {
         "protocol": protocol(
-            candidates=candidates, seed=seed, likelihood_steps=likelihood_steps, tracks=tracks
+            candidates=candidates, seed=seed, likelihood_steps=likelihood_steps, tracks=tracks,
+            cover_protocol=cover_protocol, allocation=allocation,
+            skipped_rules=skipped_rules(select_map, select_consensus),
         ),
         "summary": {
             track: summarize(cases, track=track, candidates=candidates) for track in tracks
         },
         "cases": list(cases),
     }
+
+
+def skipped_rules(select_map: bool, select_consensus: bool) -> tuple[str, ...]:
+    """The skipped selection rules, in the order ``protocol`` records them."""
+
+    pairs = (("map", select_map), ("consensus", select_consensus))
+    return tuple(sorted(name for name, chosen in pairs if not chosen))
 
 
 def print_case(case: Mapping[str, object]) -> None:

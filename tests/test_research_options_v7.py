@@ -187,3 +187,57 @@ def test_out_of_range_scales_are_refused_by_the_target(runner) -> None:  # type:
         runner.model_config("research-small", "v7", "dropout=1.0")
     with pytest.raises(DomainError, match="geometry_pair_carrier_smoothing_length"):
         runner.model_config("research-small", "v7", "carrier-smoothing=0.001")
+
+
+# Owner decision 2026-12-04 (R1_LOG, D4): new runs train group-first unless they ask for
+# nu-first.  A run's recorded option string keeps its meaning, so old runs rebuild unchanged.
+
+
+def test_new_runs_record_group_first_by_default(runner) -> None:  # type: ignore[no-untyped-def]
+    assert runner.with_default_factorization("default") == "group-first"
+    assert (
+        runner.with_default_factorization("band-limited-time")
+        == "band-limited-time,group-first"
+    )
+    assert runner.with_default_factorization("review") == "review,group-first"
+    for explicit in ("group-first", "nu-first", "band-limited-time,nu-first"):
+        assert runner.with_default_factorization(explicit) == explicit
+
+
+def test_the_new_default_is_the_group_first_model(runner) -> None:  # type: ignore[no-untyped-def]
+    for text in ("default", "band-limited-time", "review"):
+        fields = runner.resolve_options(runner.with_default_factorization(text))["model"]
+        assert fields["selector_factorization"] == "group-first-v1"
+
+
+def test_nu_first_is_the_legacy_model(runner) -> None:  # type: ignore[no-untyped-def]
+    assert runner.resolve_options("nu-first") == {
+        "model": {"selector_factorization": "nu-first-v1"},
+        "dequantization": {},
+    }
+    for profile in runner.PROFILES:
+        legacy = runner.model_config(profile, "v7", "default")
+        explicit = runner.model_config(profile, "v7", "nu-first")
+        assert explicit == legacy
+        assert explicit.fingerprint == legacy.fingerprint
+
+
+def test_recorded_option_strings_keep_their_meaning(runner) -> None:  # type: ignore[no-untyped-def]
+    # Arm N of the full MP-20 run recorded "band-limited-time"; older runs recorded
+    # "default" or nothing.  All of them rebuild as nu-first.
+    for arguments in (
+        {"profile": "research-medium", "domain": "v7"},
+        {"profile": "research-medium", "domain": "v7", "options": "default"},
+        {"profile": "research-medium", "domain": "v7", "options": "band-limited-time"},
+    ):
+        assert runner.run_config(arguments).model.selector_factorization == "nu-first-v1"
+    arm_g = {"profile": "research-medium", "domain": "v7",
+             "options": "band-limited-time,group-first"}
+    assert runner.run_config(arm_g).model.selector_factorization == "group-first-v1"
+
+
+def test_both_factorizations_are_refused(runner) -> None:  # type: ignore[no-untyped-def]
+    from crystalatlas.errors import DomainError
+
+    with pytest.raises(DomainError):
+        runner.resolve_options("group-first,nu-first")

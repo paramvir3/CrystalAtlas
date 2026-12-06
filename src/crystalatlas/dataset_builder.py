@@ -22,7 +22,7 @@ import math
 import os
 import tempfile
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, fields, is_dataclass
 from enum import Enum
 from fractions import Fraction
@@ -35,6 +35,7 @@ import numpy as np
 from .catalogue import CertifiedCatalogue
 from .certification import CrystallographyCertification
 from .config import DomainConfig
+from .cover_labels import DEFAULT_COVER_LABEL_POLICY, require_cover_label_policy
 from .data import CrystalRecord
 from .dataset_identity import (
     AmbiguousIdentityError,
@@ -52,15 +53,20 @@ from .dataset_provenance import (
     ordered_record_ids_sha256,
     ordered_record_payloads_sha256,
     ordered_record_scopes_sha256,
+    source_split_partitions,
 )
 from .dataset_splits import (
+    AnySplitMode,
     DatasetSplit,
     FrozenSplitKeys,
+    SourceSplitMode,
     SplitFractions,
     SplitMode,
     SplitRecord,
     audit_dataset_split,
     build_dataset_split,
+    build_source_split,
+    parse_split_mode,
 )
 from .errors import (
     AmbiguousPreprocessingError,
@@ -369,12 +375,19 @@ class CatalogueDatasetTargetBuilder:
     standardizer: _AuditedNumericalStandardizationBackend
     target_assigner: CatalogueTargetAssigner
     domain: DomainConfig
+    cover_label_policy: str = DEFAULT_COVER_LABEL_POLICY
+    """Opt-in cover label policy (review 2026-11-20, C1; :mod:`crystalatlas.cover_labels`).
+
+    Bound in :attr:`builder_fingerprint`, and through it in the build manifest,
+    only when it differs from the default, so legacy builders keep their identity.
+    """
 
     def __post_init__(self) -> None:
         if not isinstance(self.target_assigner, CatalogueTargetAssigner):
             raise TypeError("target_assigner must be a CatalogueTargetAssigner")
         if not isinstance(self.domain, DomainConfig):
             raise TypeError("domain must be a DomainConfig")
+        require_cover_label_policy(self.cover_label_policy)
         for name in ("policy", "hall_map_fingerprint", "algorithm_id"):
             if not hasattr(self.standardizer, name):
                 raise TypeError(f"standardizer lacks certified field {name!r}")
@@ -416,6 +429,11 @@ class CatalogueDatasetTargetBuilder:
                     ),
                 },
                 "domain": self.domain.identity_payload(),
+                **(
+                    {"cover_label_policy": self.cover_label_policy}
+                    if self.cover_label_policy != DEFAULT_COVER_LABEL_POLICY
+                    else {}
+                ),
             }
         )
 
@@ -428,6 +446,7 @@ class CatalogueDatasetTargetBuilder:
                 standardizer=self.standardizer,
                 target_assigner=self.target_assigner,
                 domain=self.domain,
+                cover_label_policy=self.cover_label_policy,
             )
         except RecordPreprocessingError:
             raise
@@ -686,6 +705,7 @@ class CompiledDatasetRecord:
                 scaffold_key=self.identity.scaffold_key,
                 element_set=support,
             ),
+            source_partitions=source_split_partitions(self.alias_scope_evidence),
         )
 
     def training_metadata(self, payload_index: int) -> CrystalRecord:
@@ -789,7 +809,7 @@ class DatasetBuildManifest:
             raise TypeError("split fingerprints must be (mode, digest) pairs")
         for mode_name, digest in split_fingerprints:
             try:
-                SplitMode(mode_name)
+                parse_split_mode(mode_name)
             except ValueError as exc:
                 raise DomainError(f"unknown split-manifest mode {mode_name!r}") from exc
             _require_digest(digest, name=f"{mode_name} split-manifest fingerprint")
@@ -1025,7 +1045,7 @@ class CompiledDataset:
 
     records: tuple[CompiledDatasetRecord, ...]
     rejections: tuple[DatasetRejection, ...]
-    splits: tuple[tuple[SplitMode, DatasetSplit], ...]
+    splits: tuple[tuple[AnySplitMode, DatasetSplit], ...]
     source_manifest: DatasetSourceManifest
     policy_decision: DatasetPolicyDecision
     manifest: DatasetBuildManifest
@@ -1077,11 +1097,167 @@ class CompiledDataset:
             record.training_metadata(index) for index, record in enumerate(self.records)
         )
 
-    def split_for(self, mode: SplitMode) -> DatasetSplit:
+    def split_for(self, mode: AnySplitMode) -> DatasetSplit:
         try:
             return dict(self.splits)[mode]
         except KeyError as exc:
             raise DomainError(f"dataset has no {mode.value} split") from exc
+
+
+@dataclass(frozen=True, slots=True)
+class AcceptedDatasetRow:
+    """One input row that passed preprocessing and identity, before deduplication.
+
+    ``reference`` and ``payload_sha256`` bind the result to its exact input row,
+    so a row executor cannot misalign results and inputs unnoticed.
+    """
+
+    reference: SourceRecordReference
+    payload_sha256: str
+    record: CanonicalRecord
+    identity: CanonicalStructureIdentity
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.reference, SourceRecordReference):
+            raise TypeError("reference must be SourceRecordReference")
+        object.__setattr__(
+            self,
+            "payload_sha256",
+            _require_digest(self.payload_sha256, name="accepted-row payload hash"),
+        )
+        if not isinstance(self.record, CanonicalTrainingRecord):
+            raise TypeError("record must be CanonicalTrainingRecord")
+        if not isinstance(self.identity, CanonicalStructureIdentity):
+            raise TypeError("identity must be CanonicalStructureIdentity")
+
+
+DatasetRowOutcome: TypeAlias = AcceptedDatasetRow | DatasetRejection
+
+
+@dataclass(frozen=True, slots=True)
+class DatasetRowCompiler:
+    """The per-row part of :meth:`DatasetCompiler.compile`.
+
+    Strict parsing, certified preprocessing and canonical identity of one row
+    read only that row's reference and payload and the three objects held
+    here, whose fingerprints are :attr:`fingerprints`.  Deduplication, splits,
+    ordering and storage are global and stay in :class:`DatasetCompiler`.
+    """
+
+    target_builder: DatasetTargetBuilder
+    catalogue: CertifiedCatalogue
+    identity_policy: IdentityPolicy
+
+    @property
+    def fingerprints(self) -> dict[str, str]:
+        return {
+            "catalogue_fingerprint": self.catalogue.fingerprint,
+            "identity_policy_fingerprint": self.identity_policy.fingerprint,
+            "target_builder_fingerprint": self.target_builder.builder_fingerprint,
+        }
+
+    def __call__(self, candidate: DatasetCandidate) -> DatasetRowOutcome:
+        try:
+            raw = DatasetCompiler._bind_raw(candidate)
+        except DomainError as exc:
+            return DatasetRejection(
+                candidate.reference,
+                candidate.payload_sha256,
+                RejectionStage.PARSE,
+                type(exc).__name__,
+                str(exc),
+            )
+        try:
+            record = self.target_builder(raw)
+            if not isinstance(record, CanonicalTrainingRecord):
+                raise InvariantViolation("target builder returned the wrong result type")
+            if record.raw_structure.fingerprint != raw.fingerprint:
+                raise InvariantViolation(
+                    "target builder returned a record for a different raw structure"
+                )
+        except RecordPreprocessingError as exc:
+            return DatasetRejection(
+                candidate.reference,
+                candidate.payload_sha256,
+                RejectionStage.CRYSTALLOGRAPHY,
+                type(exc).__name__,
+                str(exc),
+            )
+        try:
+            identity = build_canonical_identity(
+                record,
+                catalogue=self.catalogue,
+                policy=self.identity_policy,
+            )
+        except AmbiguousIdentityError as exc:
+            return DatasetRejection(
+                candidate.reference,
+                candidate.payload_sha256,
+                RejectionStage.IDENTITY,
+                type(exc).__name__,
+                str(exc),
+            )
+        return AcceptedDatasetRow(
+            candidate.reference, candidate.payload_sha256, record, identity
+        )
+
+
+class DatasetRowExecutor(Protocol):
+    """Strategy evaluating a compiler's :class:`DatasetRowCompiler` on every candidate.
+
+    It returns one outcome per candidate, in input order, whatever order it
+    computes them in; :func:`require_row_outcomes` checks that contract.
+    """
+
+    def __call__(
+        self,
+        compiler: DatasetCompiler,
+        candidates: tuple[DatasetCandidate, ...],
+    ) -> Sequence[DatasetRowOutcome]: ...
+
+
+def require_row_outcomes(
+    candidates: Sequence[DatasetCandidate],
+    outcomes: Sequence[DatasetRowOutcome],
+    *,
+    row_compiler: DatasetRowCompiler,
+) -> tuple[DatasetRowOutcome, ...]:
+    """Check that ``outcomes`` answer ``candidates`` one-to-one and in order.
+
+    Each outcome must name its candidate's reference and payload digest; an
+    accepted row must carry the parsed source label and an identity made with
+    ``row_compiler``'s catalogue and identity policy.
+    """
+
+    frozen = tuple(outcomes)
+    if len(frozen) != len(candidates):
+        raise InvariantViolation("row executor returned the wrong number of outcomes")
+    catalogue_fingerprint = row_compiler.catalogue.fingerprint
+    policy_fingerprint = row_compiler.identity_policy.fingerprint
+    for candidate, outcome in zip(candidates, frozen, strict=True):
+        if not isinstance(outcome, (AcceptedDatasetRow, DatasetRejection)):
+            raise TypeError("row executor returned an outcome of the wrong type")
+        if (
+            outcome.reference != candidate.reference
+            or outcome.payload_sha256 != candidate.payload_sha256
+        ):
+            raise InvariantViolation("row executor outcome is bound to a different input row")
+        if isinstance(outcome, AcceptedDatasetRow) and (
+            outcome.record.raw_structure.source_id != _candidate_source_id(candidate)
+            or outcome.identity.catalogue_fingerprint != catalogue_fingerprint
+            or outcome.identity.policy_fingerprint != policy_fingerprint
+        ):
+            raise InvariantViolation(
+                "accepted row was compiled from another label, catalogue or identity policy"
+            )
+    return frozen
+
+
+def _candidate_source_id(candidate: DatasetCandidate) -> str:
+    return (
+        f"{candidate.reference.source_id}/{candidate.reference.snapshot_id}/"
+        f"{candidate.reference.source_record_id}"
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1195,12 +1371,15 @@ class DatasetCompiler:
                 raise DomainError(f"snapshot {key!r} ordered record scope hash disagrees")
             require_historical_mp20_archive(receipt, artifact_roots[key], rows)
 
+    @property
+    def row_compiler(self) -> DatasetRowCompiler:
+        """The per-row part of :meth:`compile` (see :class:`DatasetRowCompiler`)."""
+
+        return DatasetRowCompiler(self.target_builder, self.catalogue, self.identity_policy)
+
     @staticmethod
     def _bind_raw(candidate: DatasetCandidate) -> RawPeriodicStructure:
-        source_id = (
-            f"{candidate.reference.source_id}/{candidate.reference.snapshot_id}/"
-            f"{candidate.reference.source_record_id}"
-        )
+        source_id = _candidate_source_id(candidate)
         if isinstance(candidate.payload, str):
             return parse_cif_structure(candidate.payload, source_id=source_id)
         raw = candidate.payload
@@ -1218,12 +1397,19 @@ class DatasetCompiler:
         candidates: Sequence[DatasetCandidate],
         *,
         artifact_roots: Mapping[tuple[str, str], str | Path],
-        split_modes: Sequence[SplitMode] = tuple(SplitMode),
+        split_modes: Sequence[AnySplitMode] = tuple(SplitMode),
         split_fractions: SplitFractions = DEFAULT_SPLIT_FRACTIONS,
         split_seed: int = 0,
         require_nonempty_splits: bool = True,
+        row_executor: DatasetRowExecutor | None = None,
     ) -> CompiledDataset:
-        """Compile, deduplicate, split, and self-audit one complete snapshot set."""
+        """Compile, deduplicate, split, and self-audit one complete snapshot set.
+
+        ``row_executor`` (opt-in) evaluates :attr:`row_compiler` on the rows, for
+        example in worker processes (:mod:`crystalatlas.dataset_parallel`).  Its
+        outcomes are checked against the inputs and then enter the same global
+        stage, in input order, as the default in-process loop.
+        """
 
         frozen_candidates = tuple(candidates)
         if not frozen_candidates:
@@ -1234,69 +1420,34 @@ class DatasetCompiler:
         if len(set(references)) != len(references):
             raise DomainError("dataset candidates contain a duplicate source-row reference")
         modes = tuple(sorted(set(split_modes), key=lambda mode: mode.value))
-        if any(not isinstance(mode, SplitMode) for mode in modes):
-            raise TypeError("split_modes must contain only SplitMode values")
+        if any(not isinstance(mode, (SplitMode, SourceSplitMode)) for mode in modes):
+            raise TypeError("split_modes must contain only SplitMode or SourceSplitMode values")
         self._verify_snapshot_contract(frozen_candidates, artifact_roots)
         policy_decision = evaluate_dataset_use(self.source_manifest, self.use_request)
         policy_decision.require_authorized()
 
+        row_compiler = self.row_compiler
+        outcomes: Iterable[DatasetRowOutcome]
+        if row_executor is None:
+            # Lazy, in input order: a non-rejection error stops at its own row.
+            outcomes = (row_compiler(candidate) for candidate in frozen_candidates)
+        else:
+            outcomes = require_row_outcomes(
+                frozen_candidates,
+                row_executor(self, frozen_candidates),
+                row_compiler=row_compiler,
+            )
         accepted_candidates: list[DatasetCandidate] = []
         canonical_records: list[CanonicalRecord] = []
         identities: list[CanonicalStructureIdentity] = []
         rejections: list[DatasetRejection] = []
-        for candidate in frozen_candidates:
-            try:
-                raw = self._bind_raw(candidate)
-            except DomainError as exc:
-                rejections.append(
-                    DatasetRejection(
-                        candidate.reference,
-                        candidate.payload_sha256,
-                        RejectionStage.PARSE,
-                        type(exc).__name__,
-                        str(exc),
-                    )
-                )
-                continue
-            try:
-                record = self.target_builder(raw)
-                if not isinstance(record, CanonicalTrainingRecord):
-                    raise InvariantViolation("target builder returned the wrong result type")
-                if record.raw_structure.fingerprint != raw.fingerprint:
-                    raise InvariantViolation(
-                        "target builder returned a record for a different raw structure"
-                    )
-            except RecordPreprocessingError as exc:
-                rejections.append(
-                    DatasetRejection(
-                        candidate.reference,
-                        candidate.payload_sha256,
-                        RejectionStage.CRYSTALLOGRAPHY,
-                        type(exc).__name__,
-                        str(exc),
-                    )
-                )
-                continue
-            try:
-                identity = build_canonical_identity(
-                    record,
-                    catalogue=self.catalogue,
-                    policy=self.identity_policy,
-                )
-            except AmbiguousIdentityError as exc:
-                rejections.append(
-                    DatasetRejection(
-                        candidate.reference,
-                        candidate.payload_sha256,
-                        RejectionStage.IDENTITY,
-                        type(exc).__name__,
-                        str(exc),
-                    )
-                )
+        for candidate, outcome in zip(frozen_candidates, outcomes, strict=True):
+            if isinstance(outcome, DatasetRejection):
+                rejections.append(outcome)
                 continue
             accepted_candidates.append(candidate)
-            canonical_records.append(record)
-            identities.append(identity)
+            canonical_records.append(outcome.record)
+            identities.append(outcome.identity)
 
         if not canonical_records:
             raise DomainError("every source row failed audited preprocessing")
@@ -1340,7 +1491,11 @@ class DatasetCompiler:
         splits = tuple(
             (
                 mode,
-                build_dataset_split(
+                build_source_split(
+                    split_inputs, mode=mode, require_nonempty=require_nonempty_splits
+                )
+                if isinstance(mode, SourceSplitMode)
+                else build_dataset_split(
                     split_inputs,
                     mode=mode,
                     fractions=split_fractions,
@@ -1388,6 +1543,7 @@ class DatasetCompiler:
 
 
 __all__ = [
+    "AcceptedDatasetRow",
     "CatalogueDatasetTargetBuilder",
     "CompiledDataset",
     "CompiledDatasetRecord",
@@ -1397,8 +1553,12 @@ __all__ = [
     "DEFAULT_SPLIT_FRACTIONS",
     "DatasetRejection",
     "DatasetRecordSummary",
+    "DatasetRowCompiler",
+    "DatasetRowExecutor",
+    "DatasetRowOutcome",
     "DatasetTargetBuilder",
     "RejectionStage",
     "SourceRecordReference",
     "canonical_training_target_fingerprint",
+    "require_row_outcomes",
 ]

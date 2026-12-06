@@ -18,14 +18,55 @@ This is an early research release (`0.1.0a1`).
 
 - The code is complete and tested: the exact symmetry engine for all 230 space groups,
   the learned selector and geometry model, training, and the CSP evaluation protocol.
-- No trained model is included yet. The current model is a pilot trained on 404 MP-20
-  structures. On its 50 held-out test formulas it finds the right structure for 13
-  within 20 attempts.
-- There are no full MP-20 benchmark numbers yet, so no claim is made that it beats
-  other generators.
+- Trained weights are not released yet.
+- On the full MP-20 benchmark CrystalAtlas is **behind the best published generators**.
+  It is very good on small unit cells and weak on large ones (see below).
 
 The research record, with every experiment registered before it was run, is in
 [`artifacts/research_2026-10-30/R1_LOG.md`](artifacts/research_2026-10-30/R1_LOG.md).
+
+## MP-20 results (CSP)
+
+Measured on 2026-12-04, scored with the standard protocol:
+
+- **Test set:** all 9 046 rows of the MP-20 test set. The 243 rows the model did not attempt
+  are counted as misses.
+- **Attempts:** 20 per formula.
+- **Matcher:** pymatgen `StructureMatcher` (stol 0.5, ltol 0.3, angle_tol 10).
+- **Model:** the default `group-first` model, trained on the MP-20 training split only.
+
+| | CrystalAtlas | DiffCSP | CrystalFlow | uFlowCSP |
+|---|---|---|---|---|
+| match rate, 20 attempts | **68.8 %** | 77.9 % | 78.3 % | 83.6 % |
+| RMS of the best match, 20 attempts | 0.112 | 0.049 | 0.058 | – |
+
+The other columns are their published values; we have not rerun them. CrystalAtlas is
+9 to 15 percentage points lower in match rate. Its matched structures are about twice as far from the
+target. The first of its 20 candidates matches 39.7 % of the time. This is not the standard
+one-attempt match rate, which is being measured now.
+
+**By size of the primitive cell**, where the gap really is:
+
+| atoms in the primitive cell | 1–4 | 5–8 | 9–12 | 13–16 | 17–20 |
+|---|---|---|---|---|---|
+| test rows | 1 860 | 2 095 | 2 204 | 1 484 | 1 403 |
+| match rate, 20 attempts | **96.6 %** | 81.0 % | 69.1 % | 44.5 % | 38.9 % |
+| first candidate matches | 76.1 % | 37.2 % | 39.5 % | 17.1 % | 19.2 % |
+| median RMS of matches | 0.000 | 0.044 | 0.063 | 0.147 | 0.177 |
+
+Cells of up to 4 atoms are essentially solved, and 5–8 atoms are good. Crystals with 13 or more atoms are a third
+of the test set but hold more than half of all misses. We have found two causes:
+
+- **Symmetry choice.** For many large cells, the correct symmetry (space group and Wyckoff
+  positions) is never among the 20 tried.
+- **Atom placement.** Even when the symmetry is right, the atoms are placed less accurately.
+
+The models were also still improving when training stopped. The analysis and the improvement
+plan are in
+[`artifacts/peer_review_2026-12-06/REVIEW.md`](artifacts/peer_review_2026-12-06/REVIEW.md).
+The size table is computed by
+[`artifacts/mp20_results_2026-12-04/by_size.py`](artifacts/mp20_results_2026-12-04/by_size.py)
+from the scorer's per-row results.
 
 ## How it works
 

@@ -275,7 +275,10 @@ def test_summary_keeps_every_case_and_attempt_in_the_denominators(csp) -> None: 
     assert summary["count_inconsistent_targets"] == 1
     assert summary["map_error_cases"] == 1 and summary["map_errors"] == ["ValueError: staged"]
     assert summary["request_error_cases"] == 0
-    assert summary["seconds"] == {"sample": 4.0, "match": 2.0, "map": 8.0, "consensus": 1.0}
+    assert summary["seconds"] == {
+        "classes": 0.0, "sample": 4.0, "match": 2.0, "map": 8.0, "consensus": 1.0,
+    }
+    assert summary["uncertified_allocation_cases"] == 0
     assert summary["match_at_1"]["wilson_95"] == list(csp.wilson_interval(1, 4))
     with pytest.raises(DomainError, match="no case"):
         csp.summarize(cases, track="primitive-count", candidates=4)
@@ -357,6 +360,7 @@ def test_target_and_case_on_a_tiny_model(csp, monkeypatch: pytest.MonkeyPatch) -
         candidates=candidates,
         seed=seed,
         likelihood_steps=4,
+        cover_protocol="iid-v1",
     )
     expected = [
         index for index in valid if physical_structure_match(payloads[index], target.payload)
@@ -420,7 +424,7 @@ def test_target_and_case_on_a_tiny_model(csp, monkeypatch: pytest.MonkeyPatch) -
     # Another target changes the matches and nothing else that a rule selects.
     other = csp.evaluate_case(
         generator, stored, track="reduced-formula", candidates=candidates, seed=seed,
-        likelihood_steps=4,
+        likelihood_steps=4, cover_protocol="iid-v1",
     )
     for rule in ("first", "map", "consensus"):
         assert other[rule]["attempt"] == case[rule]["attempt"]
@@ -429,7 +433,7 @@ def test_target_and_case_on_a_tiny_model(csp, monkeypatch: pytest.MonkeyPatch) -
     # Primitive-count track: the request carries the target's primitive atom count.
     counted = csp.evaluate_case(
         generator, stored, track="primitive-count", candidates=candidates, seed=seed,
-        likelihood_steps=2,
+        likelihood_steps=2, cover_protocol="iid-v1",
     )
     assert counted["primitive_atom_count"] == 2 and counted["track"] == "primitive-count"
     conditioned = generator.sample(replace(request, primitive_atom_count=2))
@@ -447,7 +451,8 @@ def test_target_and_case_on_a_tiny_model(csp, monkeypatch: pytest.MonkeyPatch) -
     with monkeypatch.context() as patch:
         patch.setattr(LearnedCrystalGenerator, "select_map_sample", broken)
         failed = csp.evaluate_case(
-            generator, target, track="reduced-formula", candidates=candidates, seed=seed
+            generator, target, track="reduced-formula", candidates=candidates, seed=seed,
+            cover_protocol="iid-v1",
         )
     assert failed["map"] == {
         "attempt": None,
@@ -482,7 +487,7 @@ def test_target_and_case_on_a_tiny_model(csp, monkeypatch: pytest.MonkeyPatch) -
         patch.setattr(LearnedCrystalGenerator, "sample", lambda self, request: tuple(staged))
         collided = csp.evaluate_case(
             generator, target, track="reduced-formula", candidates=candidates, seed=seed,
-            likelihood_steps=4,
+            likelihood_steps=4, cover_protocol="iid-v1",
         )
     assert collided["valid"] == case["valid"] - 1
     assert collided["failed_stages"] == {
@@ -512,7 +517,7 @@ def test_target_and_case_on_a_tiny_model(csp, monkeypatch: pytest.MonkeyPatch) -
         patch.setattr(csp, "encode_physical_structure", unexplained)
         defect = csp.evaluate_case(
             generator, target, track="reduced-formula", candidates=candidates, seed=seed,
-            likelihood_steps=4,
+            likelihood_steps=4, cover_protocol="iid-v1",
         )
     assert defect["failed_stages"] == {
         **case["failed_stages"],
@@ -534,7 +539,8 @@ def test_target_and_case_on_a_tiny_model(csp, monkeypatch: pytest.MonkeyPatch) -
     with monkeypatch.context() as patch:
         patch.setattr(LearnedCrystalGenerator, "sample", refused)
         missed = csp.evaluate_case(
-            generator, target, track="reduced-formula", candidates=candidates, seed=seed
+            generator, target, track="reduced-formula", candidates=candidates, seed=seed,
+            cover_protocol="iid-v1",
         )
     assert missed["request_error"].startswith("InvariantViolation: no formula-unit")
     assert missed["valid"] == 0 and missed["match_count"] == 0
@@ -553,6 +559,120 @@ def test_target_and_case_on_a_tiny_model(csp, monkeypatch: pytest.MonkeyPatch) -
 
 
 @pytest.mark.ml
+def test_given_covers_and_a_skipped_map_change_only_what_they_name(csp) -> None:  # type: ignore[no-untyped-def]
+    from crystalatlas.errors import DomainError
+
+    generator = _tiny_generator()
+    target = _stored_target(csp, generator)
+    candidates, seed = 6, 29
+    reference = csp.evaluate_case(
+        generator, target, track="reduced-formula", candidates=candidates, seed=seed,
+        likelihood_steps=2, cover_protocol="iid-v1",
+    )
+    device, _ = generator._device_dtype()
+    covers = []
+    for child in np.random.SeedSequence(seed).spawn(candidates):
+        seeds = child.generate_state(4, dtype=np.uint64)
+        covers.append(
+            generator._cover_sampler.sample(
+                target.composition,
+                generator=generator._torch_generator(int(seeds[2]), device),
+                device=device,
+            )
+        )
+    given = csp.evaluate_case(
+        generator, target, track="reduced-formula", candidates=candidates, seed=seed,
+        cover_samples=covers, select_map=False,
+    )
+    assert given["map"] == {
+        "attempt": None, "match": False, "rms": None, "error": None, "skipped": True,
+    }
+    assert set(given) == set(reference)
+    assert (given["cover_protocol"], reference["cover_protocol"]) == ("given-covers", "iid-v1")
+    for key in reference:
+        if key not in ("map", "seconds", "cover_protocol"):
+            assert given[key] == reference[key], key
+
+    # One cover for every attempt: the target's own table, rebuilt by the sampler.
+    own = generator._cover_sampler.cover_sample(target.composition, target.cover)
+    pinned = csp.evaluate_case(
+        generator, target, track="reduced-formula", candidates=candidates, seed=seed,
+        cover_samples=[own] * candidates, select_map=False,
+    )
+    assert pinned["valid"] >= 1
+    assert pinned["distinct_tables"] == 1
+    assert pinned["target_table_valid"] == pinned["valid"]
+    # A primitive atom count that no given cover attains is refused.
+    with pytest.raises(DomainError, match="primitive-count"):
+        csp.evaluate_case(
+            generator, replace(target, primitive_atoms=37), track="primitive-count",
+            candidates=candidates, seed=seed, cover_samples=covers, select_map=False,
+        )
+    with pytest.raises(DomainError, match="exclude each other"):
+        csp.evaluate_case(
+            generator, target, track="reduced-formula", candidates=candidates, seed=seed,
+            cover_samples=covers, cover_protocol="iid-v1",
+        )
+
+
+@pytest.mark.ml
+def test_the_default_protocol_spends_the_attempts_on_the_top_classes(csp) -> None:  # type: ignore[no-untyped-def]
+    from crystalatlas.csp_protocol import (
+        DEFAULT_CSP_COVER_PROTOCOL,
+        TopClassAllocation,
+        allocate_top_class_covers,
+    )
+    from crystalatlas.errors import DomainError
+    from crystalatlas.pipeline import GenerationMode, GenerationRequest
+
+    assert DEFAULT_CSP_COVER_PROTOCOL == "top-classes-v1"
+    generator = _tiny_generator()
+    target = _stored_target(csp, generator)
+    candidates, seed = 6, 29
+    case = csp.evaluate_case(
+        generator, target, track="reduced-formula", candidates=candidates, seed=seed,
+        select_map=False,
+    )
+    assert case["cover_protocol"] == "top-classes-v1" and case["request_error"] is None
+    allocation = case["allocation"]
+    assert sum(allocation["attempts_per_class"]) == candidates and allocation["certified"]
+
+    # The default is exactly the given-covers case of the library's allocation.
+    request = GenerationRequest(
+        mode=GenerationMode.CSP, composition=target.composition, samples=candidates, seed=seed
+    )
+    allocated = allocate_top_class_covers(generator, request)
+    assert allocation["attempt_class_ranks"] == list(allocated.class_ranks)
+    given = csp.evaluate_case(
+        generator, target, track="reduced-formula", candidates=candidates, seed=seed,
+        select_map=False, cover_samples=allocated.cover_samples,
+    )
+    for key in case:
+        if key not in ("seconds", "cover_protocol", "allocation"):
+            assert given[key] == case[key], key
+
+    # The primitive-count track keeps the conditioned sampler's support.
+    counted = csp.evaluate_case(
+        generator, target, track="primitive-count", candidates=candidates, seed=seed,
+        select_map=False,
+    )
+    assert counted["cover_protocol"] == "top-classes-v1" and counted["request_error"] is None
+
+    header = csp.protocol(candidates=20, seed=1, likelihood_steps=None, tracks=csp.TRACKS)
+    assert header["cover_protocol"]["name"] == "top-classes-v1"
+    assert header["cover_protocol"]["success"] == TopClassAllocation().success
+    assert csp.protocol(
+        candidates=20, seed=1, likelihood_steps=None, tracks=csp.TRACKS,
+        cover_protocol="iid-v1",
+    )["cover_protocol"] == {"name": "iid-v1"}
+    with pytest.raises(DomainError, match="cover_protocol"):
+        csp.evaluate_case(
+            generator, target, track="reduced-formula", candidates=candidates, seed=seed,
+            cover_protocol="random",
+        )
+
+
+@pytest.mark.ml
 def test_resumed_evaluation_reuses_finished_cases(csp, monkeypatch: pytest.MonkeyPatch) -> None:  # type: ignore[no-untyped-def]
     import json
 
@@ -564,7 +684,8 @@ def test_resumed_evaluation_reuses_finished_cases(csp, monkeypatch: pytest.Monke
     generator.model.train()
     seen: list[dict[str, object]] = []
     first = csp.evaluate_csp(
-        generator, targets, candidates=3, seed=11, likelihood_steps=2, on_case=seen.append
+        generator, targets, candidates=3, seed=11, likelihood_steps=2, on_case=seen.append,
+        cover_protocol="iid-v1",
     )
     assert generator.model.training  # the caller's mode is restored
     assert [(case["record_id"], case["track"]) for case in seen] == [
@@ -576,6 +697,8 @@ def test_resumed_evaluation_reuses_finished_cases(csp, monkeypatch: pytest.Monke
     assert seen[0]["seed"] == csp.case_seed(11, "mp-a") != seen[1]["seed"]
     assert first["cases"] == seen and set(first["summary"]) == set(csp.TRACKS)
     assert first["protocol"]["schema"] == csp.SCHEMA
+    # The result records the protocol the cases were computed under, not the default.
+    assert first["protocol"]["cover_protocol"] == {"name": "iid-v1"}
     json.dumps(first, allow_nan=False)  # the whole result is finite JSON
 
     # Resume from the JSON round trip of three finished cases: only the fourth is computed.
@@ -593,7 +716,7 @@ def test_resumed_evaluation_reuses_finished_cases(csp, monkeypatch: pytest.Monke
     fresh: list[dict[str, object]] = []
     second = csp.evaluate_csp(
         generator, targets, candidates=3, seed=11, likelihood_steps=2, done=done,
-        on_case=fresh.append,
+        on_case=fresh.append, cover_protocol="iid-v1",
     )
     assert len(calls) == 1 and len(fresh) == 1
     strip = lambda case: {k: v for k, v in case.items() if k != "seconds"}  # noqa: E731
@@ -604,9 +727,14 @@ def test_resumed_evaluation_reuses_finished_cases(csp, monkeypatch: pytest.Monke
         assert one == two
 
     with pytest.raises(DomainError, match="another protocol"):
-        csp.evaluate_csp(generator, targets, candidates=3, seed=12, done=done)
+        csp.evaluate_csp(generator, targets, candidates=3, seed=12, done=done,
+                         cover_protocol="iid-v1")
     with pytest.raises(DomainError, match="another protocol"):
-        csp.evaluate_csp(generator, targets, candidates=4, seed=11, done=done)
+        csp.evaluate_csp(generator, targets, candidates=4, seed=11, done=done,
+                         cover_protocol="iid-v1")
+    # i.i.d. cases never resume a run of the default protocol.
+    with pytest.raises(DomainError, match="another protocol"):
+        csp.evaluate_csp(generator, targets, candidates=3, seed=11, done=done)
     with pytest.raises(DomainError, match="two candidates"):
         csp.evaluate_csp(generator, targets, candidates=1, seed=11)
     with pytest.raises(DomainError, match="at least one target"):
@@ -679,3 +807,88 @@ def test_oracle_case_integrates_the_targets_own_cover(csp, monkeypatch) -> None:
     assert checked >= 3
     other = replay.oracle_case(generator, stored, draws=draws, seed=seed + 1)
     assert other["shortest_distances"] != first["shortest_distances"]
+
+
+def _skip(case, rules):  # type: ignore[no-untyped-def]
+    """``case`` as ``evaluate_case`` writes it when the named selection rules are skipped."""
+
+    skipped = dict(case)
+    for rule in rules:
+        extra = {"error": None} if rule == "map" else {"votes": None}
+        skipped[rule] = {"attempt": None, "match": False, "rms": None, **extra, "skipped": True}
+    return skipped
+
+
+def test_skipped_rules_are_reported_as_skipped_and_nothing_else_moves(csp) -> None:  # type: ignore[no-untyped-def]
+    from crystalatlas.errors import DomainError
+
+    cases = [
+        _case(csp, "a", matches={0, 2}, valid=4, first=0, chosen_map=1, consensus=2,
+              table=(3, 2), sound=4),
+        _case(csp, "b", matches={3}, valid=3, first=0, chosen_map=3, consensus=1,
+              table=(1, 1), sound=2),
+        _case(csp, "c", matches=set(), valid=2, first=0, chosen_map=2, consensus=2, sound=1),
+    ]
+    full = csp.summarize(cases, track="reduced-formula", candidates=4)
+    skipped = csp.summarize([_skip(case, ("map", "consensus")) for case in cases],
+                            track="reduced-formula", candidates=4)
+    assert skipped["skipped_rules"] == ["consensus", "map"] and "skipped_rules" not in full
+    for rule in ("map", "consensus"):
+        assert skipped[f"match_{rule}"] is None and skipped[f"mean_rms_{rule}"] is None
+    moved = {"match_map", "match_consensus", "mean_rms_map", "mean_rms_consensus",
+             "skipped_rules"}
+    assert {key for key in full if full[key] != skipped.get(key)} <= moved
+    assert skipped["match_at_1"] == full["match_at_1"]
+    assert skipped["match_at_k"] == full["match_at_k"]
+    mixed = [_skip(cases[0], ("map",)), cases[1], cases[2]]
+    with pytest.raises(DomainError, match="skipped on some cases"):
+        csp.summarize(mixed, track="reduced-formula", candidates=4)
+
+
+def test_a_skipped_consensus_changes_only_what_it_names(csp) -> None:  # type: ignore[no-untyped-def]
+    generator = _tiny_generator()
+    target = _stored_target(csp, generator)
+    candidates, seed = 6, 29
+    common = dict(track="reduced-formula", candidates=candidates, seed=seed,
+                  likelihood_steps=2, cover_protocol="iid-v1")
+    reference = csp.evaluate_case(generator, target, **common)
+    skipped = csp.evaluate_case(generator, target, select_consensus=False, **common)
+    assert skipped["consensus"] == {
+        "attempt": None, "match": False, "rms": None, "votes": None, "skipped": True,
+    }
+    assert set(skipped) == set(reference)
+    for key in reference:
+        if key not in ("consensus", "seconds"):
+            assert skipped[key] == reference[key], key
+    both = csp.evaluate_csp(generator, [target], candidates=candidates, seed=seed,
+                            tracks=("reduced-formula",), likelihood_steps=2,
+                            cover_protocol="iid-v1", select_map=False, select_consensus=False)
+    case = both["cases"][0]
+    assert case["map"]["skipped"] and case["consensus"]["skipped"]
+    assert both["summary"]["reduced-formula"]["skipped_rules"] == ["consensus", "map"]
+    assert both["protocol"]["skipped_rules"] == ["consensus", "map"]
+    default = csp.evaluate_csp(generator, [target], candidates=candidates, seed=seed,
+                               tracks=("reduced-formula",), likelihood_steps=2,
+                               cover_protocol="iid-v1")
+    assert "skipped_rules" not in default["protocol"]
+
+
+def test_one_candidate_is_allowed_only_without_the_consensus_rule(csp) -> None:  # type: ignore[no-untyped-def]
+    """match@1 needs one draw; only the consensus vote needs two (review 2026-12-06, H1)."""
+
+    from crystalatlas.errors import DomainError
+
+    generator = _tiny_generator()
+    target = _stored_target(csp, generator)
+    common = dict(tracks=("reduced-formula",), likelihood_steps=2, cover_protocol="iid-v1")
+    result = csp.evaluate_csp(generator, [target], candidates=1, seed=29,
+                              select_consensus=False, **common)
+    case = result["cases"][0]
+    assert case["attempts"] == 1 and case["consensus"]["skipped"]
+    assert result["protocol"]["candidates"] == 1
+    assert result["summary"]["reduced-formula"]["match_at_1"]["trials"] == 1
+    with pytest.raises(DomainError, match="two candidates"):
+        csp.evaluate_csp(generator, [target], candidates=1, seed=29, **common)
+    with pytest.raises(DomainError, match="at least one candidate"):
+        csp.evaluate_csp(generator, [target], candidates=0, seed=29,
+                         select_consensus=False, **common)

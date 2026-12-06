@@ -1,0 +1,14 @@
+{
+  "input_manifest_fingerprint": "a33a1406fdcefda63496612882bf3f1191ddeddad5c20b96bbfba91daeee6150",
+  "original_source_manifest_fingerprint": "bd74db104bca067bf6480f765583c37dbc19028297ab1126451d6e57bd7575b2",
+  "other_uses": "unresolved",
+  "policy_decision_fingerprint": "4a0a835af215b0b4b3b497429c9a95c040f523d1dedda2ba4ae13beb648e6a8f",
+  "record_count": 512,
+  "review_sha256": "e3974101a79724f60a6a7f430e0af5ea29d0fa25d7b10b7bf4bd14c72fad1f85",
+  "reviewed_on": "2026-10-12",
+  "reviewer": "Codex engineering review; not provider-signed or legal opinion",
+  "schema": "crystalatlas.bounded-research-source-decision.v1",
+  "source_manifest_fingerprint": "4d6963b5cfe94bd11a7a5288c7d0836ac7e584ab064e644bb85d055aad662565",
+  "source_manifest_sha256": "5a3b6d0fca7b3b849f6cb0faa3d9f5ce37fcfaffffc52dc6bf64fe6985f68b1f",
+  "training_use": "allowed"
+}

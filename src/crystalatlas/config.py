@@ -16,6 +16,10 @@ from typing import Any
 from .cover_legality import AtomBound
 from .errors import DomainError
 
+GEOMETRY_TIME_FREQUENCIES = 8
+"""Time-feature frequencies ``K`` of the model's geometry field (feature dimension
+``1 + 2K``; ``IntrinsicFieldConfig.num_time_frequencies``)."""
+
 
 def _unique_sorted_atomic_numbers(values: tuple[int, ...], name: str) -> tuple[int, ...]:
     if not isinstance(values, tuple) or not values:
@@ -426,6 +430,22 @@ class ModelConfig:
     normalizer-canonical representative and its canonical index
     (:func:`crystalatlas.symmetry_descriptors.row_geometry_descriptor`).
     """
+    selector_factorization: str = "nu-first-v1"
+    """Decision order of the cover selector (review 2026-11-20, C2).
+
+    ``nu-first-v1`` (legacy) is theory eq. (3.4),
+    ``p(nu | c) p(g | nu, c) prod_r p(a_r | a_<r, g, nu, c)``.  ``group-first-v1``
+    is ``p(g | c) p(m | g, c) prod_r p(a_r | a_<r, g, m, c)`` with ``nu = I_g m``
+    (``I_g`` the centring index), on the same legal covers
+    (:func:`crystalatlas.cover_legality.centring_multiplier`).  The multiplier
+    head adds ``selector_width**2 + selector_width`` parameters.
+
+    This field's default stays ``nu-first-v1`` because a config omits it at that value
+    (its fingerprint is the historical one) and every earlier run rebuilds through it.
+    The research runner trains ``group-first-v1`` unless a run declares ``nu-first``
+    (owner decision 2026-12-04, R1_LOG D4: match@20 0.688 against 0.678, p = 0.0145);
+    see ``with_default_factorization`` in ``scripts/train_research_v7.py``.
+    """
     geometry_local_vector_normalization: str = "rms-v1"
     """``equivariant_local`` only: ``rms-v1`` (legacy) or ``soft-v2`` (C1 at the cutoff)."""
     geometry_residual_gauge: str = "relabel-v1"
@@ -444,6 +464,18 @@ class ModelConfig:
     then representable.  It equals normalizer-v2 for every group with an improper
     operation, and for the 22 enantiomorphic types.
     """
+    geometry_field_symmetrization: str = "none"
+    """``none`` (legacy) or ``reynolds-v1`` (review 2026-11-20, C3 Fix (a)).
+
+    The theory requires the intrinsic field to be equivariant under the cover's
+    residual gauge (``03_ARCHITECTURE.md`` 3.6, Theorem 2.7); the dense backbone is
+    not under the normalizer's axis maps.  ``reynolds-v1`` evaluates
+    ``v_bar(t, q) = (1/K) sum_k D_k^-1 v(t, gamma_k . q)`` over one action per
+    linear class of the ``geometry_residual_gauge`` group, which is exactly
+    equivariant (:mod:`crystalatlas.field_symmetrization`), in every objective,
+    both samplers and the likelihood.  A field call then costs ``K`` rows.
+    Requires ``normalizer-v2`` or ``normalizer-v3`` and the dense backbone.
+    """
     element_embedding: str = "learned-v1"
     """``learned-v1`` (legacy) or ``periodic-v1`` (research 2026-11-10).
 
@@ -456,6 +488,33 @@ class ModelConfig:
     (:class:`crystalatlas.nn.composition.PeriodicElementEmbedding`).  The
     composition model's token embedding is not changed.
     """
+    geometry_time_features: str = "dyadic-v1"
+    """Flow-time features of the geometry field (review 2026-11-20, M3).
+
+    ``dyadic-v1`` (legacy): ``(t, sin 2 pi f_k t, cos 2 pi f_k t)`` with ``f_k = 2^k``,
+    ``k = 0..7``.  RK4 with ``N`` steps evaluates the field only at the stage times
+    ``m / 2N``; at ``N = 64`` the ``f = 64`` and ``f = 128`` sines vanish there and
+    the ``f = 128`` cosine is identically one, so RK4 integrates a field component
+    ``a cos(2 pi 128 t)`` to ``a`` instead of ``0``.  ``band-limited-v1``:
+    ``f_k = k + 1`` (the first eight harmonics; same feature dimension), so
+    ``f_k h <= 1/8`` at ``h = 1 / NumericsConfig.ode_steps``, which must be at least
+    ``8 * GEOMETRY_TIME_FREQUENCIES = 64``
+    (:func:`crystalatlas.nn.field.band_limited_step_count`).
+    """
+    geometry_lattice_gain_schedule: str = "constant-v1"
+    """Bound of the lattice head's linear map ``A`` (review 2026-11-20, C4).
+
+    ``constant-v1`` (legacy): ``|A_kl| <= g / 6``.  ``exact-bound-v1``:
+    ``|A_kl(t)| <= g / 6 + 1 / (1 - t + sigma)`` on ``[0, 1]`` with
+    ``sigma = geometry_lattice_gain_sigma`` and
+    ``g = geometry_lattice_linear_growth_bound``
+    (:func:`crystalatlas.nn.field.lattice_gain_bound`).
+    """
+    geometry_lattice_gain_sigma: float | None = None
+    """``exact-bound-v1`` only: the CFM lattice endpoint scale ``sigma_z``.  The
+    training objective refuses a value other than its ``sigma_lattice``."""
+    geometry_lattice_linear_growth_bound: float = 8.0
+    """``g`` of the lattice head; the legacy 8 gives ``|A_kl| <= 4/3`` (review C4)."""
 
     def __post_init__(self) -> None:
         integer_fields = (
@@ -560,6 +619,8 @@ class ModelConfig:
             raise DomainError("unsupported geometry_readout_schema")
         if not isinstance(self.selector_row_geometry_features, bool):
             raise DomainError("selector_row_geometry_features must be boolean")
+        if self.selector_factorization not in {"nu-first-v1", "group-first-v1"}:
+            raise DomainError("selector_factorization must be nu-first-v1 or group-first-v1")
         if self.geometry_lattice_head not in {"truncated-v1", "commutant-v2"}:
             raise DomainError("geometry_lattice_head must be truncated-v1 or commutant-v2")
         if self.geometry_expansion_cell not in {"conventional-v1", "primitive-v2"}:
@@ -573,8 +634,46 @@ class ModelConfig:
             raise DomainError(
                 "geometry_residual_gauge must be relabel-v1, normalizer-v2 or normalizer-v3"
             )
+        if self.geometry_field_symmetrization not in {"none", "reynolds-v1"}:
+            raise DomainError("geometry_field_symmetrization must be none or reynolds-v1")
+        if self.geometry_field_symmetrization == "reynolds-v1":
+            if self.geometry_residual_gauge not in {"normalizer-v2", "normalizer-v3"}:
+                raise DomainError(
+                    "geometry_field_symmetrization reynolds-v1 averages over the "
+                    "normalizer-v2 or normalizer-v3 residual gauge"
+                )
+            if self.geometry_backbone != "invariant_global":
+                raise DomainError(
+                    "geometry_field_symmetrization reynolds-v1 requires the "
+                    "invariant_global backbone"
+                )
         if self.element_embedding not in {"learned-v1", "periodic-v1"}:
             raise DomainError("element_embedding must be learned-v1 or periodic-v1")
+        if self.geometry_time_features not in {"dyadic-v1", "band-limited-v1"}:
+            raise DomainError("geometry_time_features must be dyadic-v1 or band-limited-v1")
+        if self.geometry_lattice_gain_schedule not in {"constant-v1", "exact-bound-v1"}:
+            raise DomainError(
+                "geometry_lattice_gain_schedule must be constant-v1 or exact-bound-v1"
+            )
+        for name in ("geometry_lattice_gain_sigma", "geometry_lattice_linear_growth_bound"):
+            value = getattr(self, name)
+            if value is None and name == "geometry_lattice_gain_sigma":
+                continue
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(float(value))
+                or float(value) <= 0.0
+            ):
+                raise DomainError(f"{name} must be finite and positive")
+            object.__setattr__(self, name, float(value))  # 48 and 48.0: one fingerprint
+        if (self.geometry_lattice_gain_schedule == "exact-bound-v1") != (
+            self.geometry_lattice_gain_sigma is not None
+        ):
+            raise DomainError(
+                "geometry_lattice_gain_sigma is required by exact-bound-v1 and "
+                "applies to it only"
+            )
         if self.geometry_local_vector_normalization not in {"rms-v1", "soft-v2"}:
             raise DomainError(
                 "geometry_local_vector_normalization must be rms-v1 or soft-v2"
@@ -638,6 +737,14 @@ class CrystalAtlasConfig:
             raise DomainError("only the normative fractional-row convention is supported")
         if self.chirality_quotient != "SO(3)":
             raise DomainError("version 1 keeps enantiomers distinct and requires SO(3)")
+        band_limit = 8 * GEOMETRY_TIME_FREQUENCIES  # f h <= 1/8 for f = 1..K (review M3)
+        if (
+            self.model.geometry_time_features == "band-limited-v1"
+            and self.numerics.ode_steps < band_limit
+        ):
+            raise DomainError(
+                f"band-limited-v1 time features need NumericsConfig.ode_steps >= {band_limit}"
+            )
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-compatible representation."""
@@ -659,12 +766,24 @@ class CrystalAtlasConfig:
             del payload["model"]["selector_symmetry_descriptors"]
         if not payload["model"]["selector_row_geometry_features"]:
             del payload["model"]["selector_row_geometry_features"]
+        if payload["model"]["selector_factorization"] == "nu-first-v1":
+            del payload["model"]["selector_factorization"]
         if payload["model"]["geometry_local_vector_normalization"] == "rms-v1":
             del payload["model"]["geometry_local_vector_normalization"]
         if payload["model"]["geometry_residual_gauge"] == "relabel-v1":
             del payload["model"]["geometry_residual_gauge"]
+        if payload["model"]["geometry_field_symmetrization"] == "none":
+            del payload["model"]["geometry_field_symmetrization"]
         if payload["model"]["element_embedding"] == "learned-v1":
             del payload["model"]["element_embedding"]
+        if payload["model"]["geometry_time_features"] == "dyadic-v1":
+            del payload["model"]["geometry_time_features"]
+        if payload["model"]["geometry_lattice_gain_schedule"] == "constant-v1":
+            del payload["model"]["geometry_lattice_gain_schedule"]
+        if payload["model"]["geometry_lattice_gain_sigma"] is None:
+            del payload["model"]["geometry_lattice_gain_sigma"]
+        if payload["model"]["geometry_lattice_linear_growth_bound"] == 8.0:
+            del payload["model"]["geometry_lattice_linear_growth_bound"]
         return payload
 
     @property

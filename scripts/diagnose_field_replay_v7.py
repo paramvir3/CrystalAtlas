@@ -234,8 +234,10 @@ def main() -> None:
     generator.model.eval()
     for target in targets:
         request_seed = case_seed(seed, target.record_id)
+        # The replay arm of the registered M-series measurements: i.i.d. covers.
         case = evaluate_case(
-            generator, target, track=TRACK, candidates=args.candidates, seed=request_seed
+            generator, target, track=TRACK, candidates=args.candidates, seed=request_seed,
+            cover_protocol="iid-v1",
         )
         replay.append(case)
         clock = time.perf_counter()

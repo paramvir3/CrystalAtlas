@@ -1,16 +1,21 @@
-"""Archive binding for the narrowly pinned historical MP20 scope.
+"""Archive binding for the narrowly pinned historical MP20 scopes.
 
-No downloading, permission inference, canonicalization or filtering occurs here.
-Both ingestion entry points call this validator before any target is built.
+Two snapshots of the frozen CDVAE MP-20 benchmark are recognised: the 512-row
+train-only pilot and the full corpus (every row of the three published
+containers).  No downloading, permission inference, canonicalization or
+filtering occurs here.  Both ingestion entry points call this validator before
+any target is built.
 """
 
 from __future__ import annotations
 
 import os
 import stat
+from collections.abc import Mapping
 from hashlib import sha256
 from pathlib import Path
 
+from .benchmark_data import BenchmarkCifRow, read_benchmark_cif_csv
 from .dataset_provenance import (
     ArtifactChecksum,
     ArtifactRole,
@@ -18,6 +23,10 @@ from .dataset_provenance import (
     RecordScopePolicy,
     SourceRecordScopeEvidence,
     _strict_json_loads,
+    full_cdvae_mp20_container_uri,
+    full_cdvae_mp20_containers,
+    full_cdvae_mp20_selection_spec_bytes,
+    full_cdvae_mp20_source,
     historical_cdvae_mp20_source,
 )
 from .errors import DomainError
@@ -57,6 +66,9 @@ def require_historical_mp20_archive(
     merely because an earlier integrity pass saw a matching path. This is not a
     sandbox against an adversary replacing ancestor directories during a read.
     """
+    if receipt.source.record_scope_policy is RecordScopePolicy.CDVAE_MP20_FULL:
+        _require_full_mp20_archive(receipt, root, rows)
+        return
     if receipt.source.record_scope_policy is not RecordScopePolicy.CDVAE_MP20_HISTORICAL:
         return
     if not rows:
@@ -179,3 +191,103 @@ def require_historical_mp20_archive(
                 "historical MP20 ordered row binding disagrees with archived bytes"
             )
         _read_bound(base, cif_artifact, 16 * 1024 * 1024)
+
+
+def read_full_mp20_rows(containers: Mapping[str, Path]) -> tuple[BenchmarkCifRow, ...]:
+    """Every published row in the full corpus order: train, val, test; file order within each.
+
+    ``containers`` maps each published partition to its CSV.  Every container
+    must match its pinned digest and row count; no row is dropped, and a
+    material ID may not repeat across partitions.  This one function defines the
+    record order of both the bundle builder and the archive validator.
+    """
+    pins = full_cdvae_mp20_containers()
+    if set(containers) != {partition for partition, _, _ in pins}:
+        raise DomainError("full MP20 needs exactly the train, val and test containers")
+    rows = tuple(
+        row
+        for partition, digest, count in pins
+        for row in read_benchmark_cif_csv(
+            containers[partition],
+            split=partition,
+            expected_sha256=digest,
+            expected_count=count,
+        )
+    )
+    if len({row.material_id for row in rows}) != len(rows):
+        raise DomainError("source material identifiers overlap across published splits")
+    return rows
+
+
+def _require_full_mp20_archive(
+    receipt: DatasetSourceReceipt,
+    root: str | Path,
+    rows: tuple[tuple[str, str, SourceRecordScopeEvidence], ...],
+) -> None:
+    """Replay every ordered record against the archived, pinned source containers.
+
+    The snapshot must hold each published row exactly once, in the corpus
+    order, with the row's own CIF digest, metadata digest, partition and
+    container URI.  The containers are the archived copies inside the snapshot
+    root, read through the same symlink-refusing bound reader.
+    """
+    if not rows:
+        raise DomainError("full MP20 archive has no records")
+    base = Path(root)
+    if base.is_symlink():
+        raise DomainError("full MP20 root must not be a symbolic link")
+    base = base.resolve(strict=True)
+    for _, _, scope in rows:
+        scope.require_for(receipt.source)
+    template = full_cdvae_mp20_source(
+        reviewed_on=receipt.source.license.reviewed_on,
+        training_use=receipt.source.license.training_use,
+    )
+    if receipt.source != template:
+        raise DomainError("full MP20 requires its reviewed declaration and dated evidence")
+    if (
+        receipt.snapshot.selection_spec_sha256
+        != sha256(full_cdvae_mp20_selection_spec_bytes()).hexdigest()
+    ):
+        raise DomainError("full MP20 snapshot must use the every-row selection specification")
+    by_role_digest: dict[tuple[ArtifactRole, str], list[ArtifactChecksum]] = {}
+    for artifact in receipt.snapshot.artifacts:
+        by_role_digest.setdefault((artifact.role, artifact.sha256), []).append(artifact)
+
+    def artifact_for(role: ArtifactRole, digest: str) -> ArtifactChecksum:
+        matches = by_role_digest.get((role, digest), [])
+        if len(matches) != 1:
+            raise DomainError("full MP20 requires exactly one artifact of the cited role")
+        return matches[0]
+
+    _read_bound(
+        base,
+        artifact_for(ArtifactRole.TERMS, template.license.terms_evidence_sha256),
+        2 * 1024 * 1024,
+    )
+    claims = dict(rows[0][2].claims)
+    _read_bound(
+        base,
+        artifact_for(ArtifactRole.AUXILIARY, claims["review_artifact_sha256"]),
+        2 * 1024 * 1024,
+    )
+    containers: dict[str, Path] = {}
+    for partition, digest, _ in full_cdvae_mp20_containers():
+        artifact = artifact_for(ArtifactRole.AUXILIARY, digest)
+        _read_bound(base, artifact, 64 * 1024 * 1024)
+        containers[partition] = base / artifact.relative_path
+    published = read_full_mp20_rows(containers)
+    if len(rows) != len(published):
+        raise DomainError("full MP20 snapshot must hold every published row exactly once")
+    for (record_id, payload_sha, scope), row in zip(rows, published, strict=True):
+        if (
+            record_id != row.material_id
+            or payload_sha != row.cif_sha256
+            or scope.source_metadata_sha256 != row.metadata_sha256
+            or dict(scope.claims)["source_partition"] != row.split
+            or scope.evidence_uri != full_cdvae_mp20_container_uri(row.split)
+        ):
+            raise DomainError(
+                "full MP20 ordered record disagrees with its archived source row"
+            )
+        _read_bound(base, artifact_for(ArtifactRole.DATA, payload_sha), 16 * 1024 * 1024)

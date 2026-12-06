@@ -32,6 +32,8 @@ from __future__ import annotations
 
 import itertools
 import math
+import sys
+import time as time_module
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
@@ -41,7 +43,19 @@ import numpy as np
 from ._optional import require_torch
 from .decoder import CrystalScaffold, OrbitAssignment
 from .errors import DomainError
-from .flow import FlowState, FlowVelocity, integrate_rk4
+from .field_symmetrization import (
+    ReynoldsFieldOutput,
+    average_output,
+    cover_linear_quotient,
+    quotient_tensors,
+)
+from .flow import (
+    CFMLossTerms,
+    FlowState,
+    FlowVelocity,
+    conditional_flow_matching_loss,
+    integrate_rk4,
+)
 from .flow_oracle import TinyFlowOracle
 from .geometry import ContinuousCover, IntrinsicCoverLayout
 from .learned import CrystalAtlasModel, LearnedCrystalGenerator
@@ -51,6 +65,9 @@ from .nn.field import PackedIntrinsicFieldOutput
 torch = require_torch()
 Tensor = torch.Tensor
 VelocityField = Callable[[Tensor, Tensor, Tensor], FlowVelocity]
+
+TOY_TRAINING_TARGETS: tuple[str, ...] = ("sampled", "rao-blackwell", "oracle")
+"""Regression targets of :func:`train_on_toy` (review 2026-11-20, M2)."""
 
 
 @dataclass(frozen=True)
@@ -74,6 +91,31 @@ class F10Toy:
     @property
     def cover(self) -> ContinuousCover:
         return ContinuousCover.from_exact_scaffold(self.scaffolds[0])
+
+    def restricted(self, records: Sequence[int]) -> F10Toy:
+        """The toy on the chosen records, in the given order, at uniform weight.
+
+        Because this toy's weights are uniform, the layout-gauge oracle of the result is
+        the conditional law of this toy's oracle given that the record is one of the
+        chosen (R1_LOG 2026-11-29, E1-r1; ``tests/test_toy_restriction.py``).
+        """
+
+        chosen = tuple(records)
+        if (
+            not chosen
+            or any(isinstance(item, bool) or not isinstance(item, int) for item in chosen)
+            or len(set(chosen)) != len(chosen)
+            or not all(0 <= item < len(self.scaffolds) for item in chosen)
+        ):
+            raise DomainError(
+                f"records must be distinct integer indices in [0, {len(self.scaffolds)})"
+            )
+        return F10Toy(
+            tuple(self.scaffolds[item] for item in chosen),
+            tuple(self.metrics[item] for item in chosen),
+            sigma_z=self.sigma_z,
+            sigma_eta=self.sigma_eta,
+        )
 
 
 @dataclass(frozen=True)
@@ -294,8 +336,29 @@ class LearnedToyField:
         self._counts = torch.as_tensor(
             composition.coefficients, dtype=self.dtype, device=self.device
         )
+        # reynolds-v1 (review 2026-11-20, C3): the averaged field the objective trains.
+        options = model.scientific_config.model
+        self._reynolds = (
+            None
+            if options.geometry_field_symmetrization == "none"
+            else quotient_tensors(
+                cover_linear_quotient(self.layout, options.geometry_residual_gauge),
+                dtype=self.dtype,
+                device=self.device,
+            )
+        )
 
-    def _output(self, time: Tensor, z: Tensor, eta: Tensor) -> PackedIntrinsicFieldOutput:
+    def _output(
+        self, time: Tensor, z: Tensor, eta: Tensor
+    ) -> PackedIntrinsicFieldOutput | ReynoldsFieldOutput:
+        if self._reynolds is None:
+            return self._field_output(time, z, eta)
+        rows = self._reynolds.rows(int(z.shape[0]))
+        z_rows, eta_rows = rows.states(z, eta)
+        time = torch.as_tensor(time, dtype=self.dtype, device=self.device)
+        return average_output(rows, self._field_output(rows.times(time), z_rows, eta_rows))
+
+    def _field_output(self, time: Tensor, z: Tensor, eta: Tensor) -> PackedIntrinsicFieldOutput:
         # One batched bridge pass (equal to per-record expansion up to rounding);
         # the field is the production packed field.
         batch = z.shape[0]
@@ -348,6 +411,9 @@ def train_on_toy(
     intrinsic_kernel: str = "fractional-v1",
     coupling: str = "independent",
     coupling_candidates: int = 8,
+    target: str = "sampled",
+    oracle: TinyFlowOracle | None = None,
+    log_every: int | None = None,
 ) -> list[float]:
     """Adam on the production batched CFM objective; returns per-step losses.
 
@@ -356,20 +422,64 @@ def train_on_toy(
     ``intrinsic_kernel`` and ``coupling`` are passed to the objective (see
     :func:`toy_oracle`; the oracle's endpoint law is the same for every coupling,
     its velocity field is that of the independent coupling).
+
+    ``target`` is the regression target (review 2026-11-20, M2):
+
+    * ``sampled`` (default): the objective's sampled conditional velocity ``U``;
+    * ``rao-blackwell``: the same objective with ``cfm_target="rao-blackwell-v1"``,
+      ``E[U | X, m]``;
+    * ``oracle`` (oracle distillation): paths from ``oracle.sample_paths`` and the
+      exact marginal velocity ``v*`` of ``oracle`` at each path state as the target,
+      in the production loss metric.  The population minimizer is the same
+      (theory 2.9) and the target carries no noise.  ``oracle`` must be the toy's
+      law for the same ``intrinsic_kernel`` (e.g. ``toy_oracle(model, toy,
+      layout_gauge=True)``), and the coupling must be ``independent``, whose
+      velocity it is.  Draws come from a CPU generator seeded with ``seed``,
+      because the oracle is a CPU float64 object.
+
+    ``log_every`` prints the mean loss of the last ``log_every`` steps to stderr.
     """
 
     if steps < 1 or batch_size < 1 or not learning_rate > 0.0:
         raise DomainError("steps, batch_size and learning_rate must be positive")
     if final_learning_rate is not None and not 0.0 < final_learning_rate <= learning_rate:
         raise DomainError("final_learning_rate must lie in (0, learning_rate]")
+    if target not in TOY_TRAINING_TARGETS:
+        raise DomainError(f"target must be one of {TOY_TRAINING_TARGETS}")
+    if (oracle is None) != (target != "oracle"):
+        raise DomainError("an oracle is required with, and only with, target='oracle'")
+    if log_every is not None and log_every < 1:
+        raise DomainError("log_every must be a positive integer")
+    gain_sigma = model.scientific_config.model.geometry_lattice_gain_sigma
+    if gain_sigma is not None and gain_sigma != toy.sigma_z:
+        # exact-bound-v1 (review 2026-11-20, C4) is matched to the toy's sigma_z.
+        raise DomainError(
+            f"geometry_lattice_gain_sigma {gain_sigma!r} differs from the toy's "
+            f"sigma_z {toy.sigma_z!r}"
+        )
     # As in training_objectives: the CFM objective performs no checkpointed inference.
     generator = LearnedCrystalGenerator(model, allow_untrained=True)
     field = model.geometry_field
     parameter = next(field.parameters())
     torch_generator = torch.Generator(device=parameter.device).manual_seed(seed)
+    objective_options: dict[str, str] = (
+        {"cfm_target": "rao-blackwell-v1"} if target == "rao-blackwell" else {}
+    )
+    if oracle is not None:
+        if coupling != "independent":
+            raise DomainError(
+                "oracle distillation regresses the independent coupling's velocity"
+            )
+        if oracle.sigma_z != toy.sigma_z or (oracle.sigma_eta is None) != (
+            intrinsic_kernel == "cartesian-v2"
+        ):
+            raise DomainError("the oracle's kernel differs from the toy's and intrinsic_kernel")
+        toy_field = LearnedToyField(model, toy.cover)
+        torch_generator = torch.Generator().manual_seed(seed)
     optimizer = torch.optim.Adam(field.parameters(), lr=learning_rate)
     field.train()
     losses = []
+    started = time_module.perf_counter()
     for step in range(steps):
         if final_learning_rate is not None:
             progress = step / max(steps - 1, 1)
@@ -378,37 +488,80 @@ def train_on_toy(
             )
             for group in optimizer.param_groups:
                 group["lr"] = rate
-        records = torch.randint(
-            len(toy.scaffolds),
-            (batch_size,),
-            generator=torch_generator,
-            device=parameter.device,
-        ).tolist()
-        time = torch.rand(
-            batch_size,
-            generator=torch_generator,
-            dtype=parameter.dtype,
-            device=parameter.device,
-        )
-        result = generator.geometry_cfm_objective_batch(
-            tuple(toy.scaffolds[index] for index in records),
-            tuple(toy.metrics[index] for index in records),
-            time=time,
-            sigma_z=toy.sigma_z,
-            sigma_eta=toy.sigma_eta,
-            generator=torch_generator,
-            geometry_field=field,
-            intrinsic_kernel=intrinsic_kernel,
-            coupling=coupling,
-            coupling_candidates=coupling_candidates,
-        )
-        loss = result.loss.per_sample.mean()
+        if oracle is not None:
+            loss = _oracle_distillation_loss(
+                toy_field, oracle, batch_size, torch_generator, parameter
+            )
+        else:
+            records = torch.randint(
+                len(toy.scaffolds),
+                (batch_size,),
+                generator=torch_generator,
+                device=parameter.device,
+            ).tolist()
+            time = torch.rand(
+                batch_size,
+                generator=torch_generator,
+                dtype=parameter.dtype,
+                device=parameter.device,
+            )
+            result = generator.geometry_cfm_objective_batch(
+                tuple(toy.scaffolds[index] for index in records),
+                tuple(toy.metrics[index] for index in records),
+                time=time,
+                sigma_z=toy.sigma_z,
+                sigma_eta=toy.sigma_eta,
+                generator=torch_generator,
+                geometry_field=field,
+                intrinsic_kernel=intrinsic_kernel,
+                coupling=coupling,
+                coupling_candidates=coupling_candidates,
+                **objective_options,
+            )
+            loss = result.loss.per_sample.mean()
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
         optimizer.step()
         losses.append(float(loss.detach()))
+        if log_every is not None and (step + 1) % log_every == 0:
+            print(
+                f"step {step + 1}/{steps} mean loss {np.mean(losses[-log_every:]):.6g} "
+                f"{time_module.perf_counter() - started:.0f} s",
+                file=sys.stderr,
+                flush=True,
+            )
     field.eval()
     return losses
+
+
+def _oracle_distillation_loss(
+    toy_field: LearnedToyField,
+    oracle: TinyFlowOracle,
+    batch_size: int,
+    generator: torch.Generator,
+    parameter: Tensor,
+) -> Tensor:
+    """Mean production-metric loss of the field against ``v*`` on oracle path samples."""
+
+    time = torch.rand(batch_size, generator=generator, dtype=torch.float64)
+    path = oracle.sample_paths(time, generator=generator)
+    exact = oracle.velocity_at_times(time, path.state.z, path.state.eta)
+
+    def move(value: Tensor) -> Tensor:
+        return value.to(dtype=parameter.dtype, device=parameter.device)
+
+    evaluation = toy_field._evaluate(move(time), move(path.state.z), move(path.state.eta))
+    terms = conditional_flow_matching_loss(
+        evaluation.velocity,
+        FlowVelocity(move(exact.z), move(exact.eta)),
+        current_lattice_metric=evaluation.lattice_metric,
+        current_coordinate_metric=evaluation.coordinate_metric,
+        atom_count=toy_field.layout.expanded_atom_count,
+        return_terms=True,
+    )
+    if not isinstance(terms, CFMLossTerms):  # pragma: no cover - static contract
+        raise AssertionError("CFM loss did not return its requested terms")
+    return terms.per_sample.mean()
 
 
 def _metric_norm(

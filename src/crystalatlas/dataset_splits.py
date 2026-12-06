@@ -19,6 +19,13 @@ cryptographic ranks derived from the seed resolve all ties.  Balanced graph
 partitioning is NP-hard in general, so this is a deterministic, scalable
 heuristic rather than a claim of globally optimal cardinalities.  Leakage
 freedom, unlike cardinality optimality, is exact and is audited separately.
+
+A :class:`SourceSplitMode` is not allocated at all: it keeps the partition
+that the source itself published for every row (a benchmark's own split).
+A record merged from rows of several partitions goes to the first partition
+in :data:`UPSTREAM_PRECEDENCE` (test, then validation, then train) that any of
+its rows belongs to.  Such a split holds no equivalence relation disjoint and
+is audited for faithfulness to the declared rows, not for leakage.
 """
 
 from __future__ import annotations
@@ -34,7 +41,7 @@ from enum import Enum
 from fractions import Fraction
 from hashlib import sha256
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, TypeAlias
 
 from .errors import DomainError
 
@@ -92,6 +99,44 @@ class SplitMode(str, Enum):  # noqa: UP042 - importable by the Python-3.10 ML sm
     ELEMENT_SET = "element-set"
 
 
+class SourceSplitMode(str, Enum):  # noqa: UP042 - importable by the Python-3.10 ML smoke image
+    """A partition published row by row by the source itself and kept verbatim.
+
+    A separate type from :class:`SplitMode` on purpose: these modes hold no
+    equivalence relation disjoint (a benchmark's random split can separate two
+    polymorphs or two records of one composition), so code that iterates the
+    leakage-free modes never picks one up by accident.
+    """
+
+    UPSTREAM = "upstream-v1"
+
+
+AnySplitMode: TypeAlias = SplitMode | SourceSplitMode
+_SPLIT_MODE_TYPES: Final = (SplitMode, SourceSplitMode)
+# The declared rule for a record whose source rows lie in several partitions.
+UPSTREAM_PRECEDENCE: Final = ("test", "validation", "train")
+
+
+def parse_split_mode(value: object) -> SplitMode | SourceSplitMode:
+    """Return the split mode named by ``value``; raise ValueError if it names none."""
+
+    for kind in _SPLIT_MODE_TYPES:
+        try:
+            return kind(value)
+        except ValueError:
+            continue
+    raise ValueError(f"unknown split mode {value!r}")
+
+
+def upstream_partition(source_partitions: Sequence[str]) -> str:
+    """Resolve declared row partitions: test if any row is test, else validation, else train."""
+
+    for partition in UPSTREAM_PRECEDENCE:
+        if partition in source_partitions:
+            return partition
+    raise DomainError("the upstream split needs the declared source partition of every record")
+
+
 @dataclass(frozen=True, slots=True)
 class FrozenSplitKeys:
     """Upstream-certified identities used by the splitter without inference.
@@ -133,18 +178,41 @@ class FrozenSplitKeys:
 
 @dataclass(frozen=True, slots=True)
 class SplitRecord:
-    """Stable record identifier together with its already frozen split keys."""
+    """Stable record identifier together with its already frozen split keys.
+
+    ``source_partitions`` are the distinct partitions that the source published
+    for the record's rows (declared provenance, never inferred).  They are kept
+    outside :class:`FrozenSplitKeys` because they are not a function of the
+    physical identity: two records sharing a polymorph key may come from
+    different published partitions.
+    """
 
     record_id: str
     keys: FrozenSplitKeys
+    source_partitions: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         _require_key(self.record_id, name="record_id")
         if not isinstance(self.keys, FrozenSplitKeys):
             raise TypeError("keys must be FrozenSplitKeys")
+        declared = tuple(self.source_partitions)
+        if any(item not in _PARTITIONS for item in declared) or len(set(declared)) != len(
+            declared
+        ):
+            raise DomainError("source_partitions must be distinct train/validation/test names")
+        object.__setattr__(
+            self,
+            "source_partitions",
+            tuple(partition for partition in _PARTITIONS if partition in declared),
+        )
 
     def to_dict(self) -> dict[str, object]:
-        return {"record_id": self.record_id, "keys": self.keys.to_dict()}
+        value: dict[str, object] = {"record_id": self.record_id, "keys": self.keys.to_dict()}
+        if self.source_partitions:
+            # Omitted when empty, so every input without declared partitions
+            # keeps its existing dataset fingerprint.
+            value["source_partitions"] = list(self.source_partitions)
+        return value
 
 
 def _as_fraction(value: Fraction | int | float | str, *, name: str) -> Fraction:
@@ -217,7 +285,9 @@ class SplitFractions:
         return {name: _fraction_text(value) for name, value in self.items()}
 
 
-def _mode_key(record: SplitRecord, mode: SplitMode) -> str | tuple[int, ...]:
+def _mode_key(record: SplitRecord, mode: AnySplitMode) -> str | tuple[int, ...]:
+    if mode is SourceSplitMode.UPSTREAM:
+        return upstream_partition(record.source_partitions)
     if mode is SplitMode.COMPOSITION:
         return record.keys.composition_key
     if mode is SplitMode.PROTOTYPE:
@@ -229,7 +299,7 @@ def _mode_key(record: SplitRecord, mode: SplitMode) -> str | tuple[int, ...]:
     raise DomainError(f"unsupported split mode {mode!r}")
 
 
-def _encoded_group_key(mode: SplitMode, value: str | tuple[int, ...]) -> str:
+def _encoded_group_key(mode: AnySplitMode, value: str | tuple[int, ...]) -> str:
     encoded: object = list(value) if isinstance(value, tuple) else value
     return _canonical_json({"mode": mode.value, "value": encoded})
 
@@ -288,7 +358,7 @@ def _require_seed(seed: int) -> None:
 
 def _allocation_payload(
     *,
-    mode: SplitMode,
+    mode: AnySplitMode,
     seed: int,
     fractions: SplitFractions,
     require_nonempty: bool,
@@ -310,9 +380,14 @@ def _allocation_payload(
 
 @dataclass(frozen=True, slots=True)
 class DatasetSplitManifest:
-    """Self-checking split receipt containing stable record/group assignments."""
+    """Self-checking split receipt containing stable record/group assignments.
 
-    mode: SplitMode
+    For a :class:`SourceSplitMode` the assignment is declared, not allocated:
+    the receipt records seed 0, the realized fractions, and one group per
+    nonempty partition (the resolved partition itself).
+    """
+
+    mode: AnySplitMode
     seed: int
     fractions: SplitFractions
     require_nonempty: bool
@@ -327,8 +402,8 @@ class DatasetSplitManifest:
     manifest_fingerprint: str
 
     def __post_init__(self) -> None:
-        if not isinstance(self.mode, SplitMode):
-            raise TypeError("mode must be SplitMode")
+        if not isinstance(self.mode, _SPLIT_MODE_TYPES):
+            raise TypeError("mode must be SplitMode or SourceSplitMode")
         _require_seed(self.seed)
         if not isinstance(self.fractions, SplitFractions):
             raise TypeError("fractions must be SplitFractions")
@@ -371,6 +446,8 @@ class DatasetSplitManifest:
                 raise DomainError("a zero-mass partition contains assigned records")
             if self.require_nonempty and fraction_map[split] > 0 and count == 0:
                 raise DomainError("a required nonempty partition contains no records")
+        if isinstance(self.mode, SourceSplitMode):
+            self._require_declared_shape()
         unsigned_allocation = _allocation_payload(
             mode=self.mode,
             seed=self.seed,
@@ -384,6 +461,27 @@ class DatasetSplitManifest:
             raise DomainError("allocation fingerprint is internally inconsistent")
         if self.manifest_fingerprint != _fingerprint(self._unsigned_payload()):
             raise DomainError("split manifest fingerprint is internally inconsistent")
+
+    def _require_declared_shape(self) -> None:
+        # A declared assignment uses no randomness and no requested masses.
+        if self.seed != 0:
+            raise DomainError("a declared source split records seed 0")
+        realized = {
+            split: Fraction(count, self.record_count) for split, count in self.record_counts
+        }
+        if dict(self.fractions.items()) != realized:
+            raise DomainError("a declared source split records its realized fractions")
+        groups = tuple(
+            sorted(
+                (_encoded_group_key(self.mode, split), split)
+                for split, count in self.record_counts
+                if count
+            )
+        )
+        if self.group_assignments != groups:
+            raise DomainError("a declared source split groups records by resolved partition")
+        if self.require_nonempty and any(count == 0 for _, count in self.record_counts):
+            raise DomainError("a required nonempty declared partition contains no records")
 
     def _unsigned_payload(self) -> dict[str, object]:
         return {
@@ -459,7 +557,7 @@ class DatasetSplitManifest:
         ):
             raise DomainError("split manifest fractions are malformed")
         try:
-            mode = SplitMode(payload["mode"])
+            mode = parse_split_mode(payload["mode"])
             fractions = SplitFractions.from_values(
                 fractions_payload["train"],
                 fractions_payload["validation"],
@@ -574,17 +672,10 @@ def _partition_loss(counts: Mapping[str, int], targets: Mapping[str, Fraction]) 
     return loss
 
 
-def assert_split_no_leakage(
-    records: Sequence[SplitRecord],
+def _total_assignment(
+    ordered: tuple[SplitRecord, ...],
     assignments: Mapping[str, str] | Sequence[tuple[str, str]],
-    *,
-    mode: SplitMode,
-) -> None:
-    """Require a total partition with neither mode-key nor polymorph leakage."""
-
-    if not isinstance(mode, SplitMode):
-        raise TypeError("mode must be SplitMode")
-    ordered = _canonical_records(records)
+) -> dict[str, str]:
     assignment_items = (
         tuple(assignments.items()) if isinstance(assignments, Mapping) else tuple(assignments)
     )
@@ -598,6 +689,25 @@ def assert_split_no_leakage(
         raise DomainError(f"split assignment is not total; missing={missing}, extra={extra}")
     if any(split not in _PARTITIONS for split in assignment.values()):
         raise DomainError("split assignment contains an unknown partition")
+    return assignment
+
+
+def assert_split_no_leakage(
+    records: Sequence[SplitRecord],
+    assignments: Mapping[str, str] | Sequence[tuple[str, str]],
+    *,
+    mode: SplitMode,
+) -> None:
+    """Require a total partition with neither mode-key nor polymorph leakage.
+
+    Only a :class:`SplitMode` promises this; a declared source split is checked
+    by :func:`assert_source_assignment` instead.
+    """
+
+    if not isinstance(mode, SplitMode):
+        raise TypeError("mode must be SplitMode")
+    ordered = _canonical_records(records)
+    assignment = _total_assignment(ordered, assignments)
 
     group_partition: dict[str, str] = {}
     polymorph_partition: dict[str, str] = {}
@@ -614,6 +724,28 @@ def assert_split_no_leakage(
             raise DomainError(f"{mode.value} leakage detected across dataset partitions")
 
 
+def assert_source_assignment(
+    records: Sequence[SplitRecord],
+    assignments: Mapping[str, str] | Sequence[tuple[str, str]],
+    *,
+    mode: SourceSplitMode,
+) -> None:
+    """Require a total assignment equal to every record's resolved declared partition.
+
+    No leakage is asserted: the source's own split may separate polymorphs.
+    """
+
+    if not isinstance(mode, SourceSplitMode):
+        raise TypeError("mode must be SourceSplitMode")
+    ordered = _canonical_records(records)
+    assignment = _total_assignment(ordered, assignments)
+    for record in ordered:
+        if assignment[record.record_id] != _mode_key(record, mode):
+            raise DomainError(
+                f"{mode.value} assignment disagrees with a record's declared source partitions"
+            )
+
+
 def audit_dataset_split(records: Sequence[SplitRecord], manifest: DatasetSplitManifest) -> None:
     """Recompute every input-dependent invariant in a persisted split receipt."""
 
@@ -622,7 +754,10 @@ def audit_dataset_split(records: Sequence[SplitRecord], manifest: DatasetSplitMa
     ordered = _canonical_records(records)
     if dataset_split_fingerprint(ordered) != manifest.dataset_fingerprint:
         raise DomainError("split manifest belongs to a different frozen dataset")
-    assert_split_no_leakage(ordered, manifest.record_assignments, mode=manifest.mode)
+    if isinstance(manifest.mode, SourceSplitMode):
+        assert_source_assignment(ordered, manifest.record_assignments, mode=manifest.mode)
+    else:
+        assert_split_no_leakage(ordered, manifest.record_assignments, mode=manifest.mode)
 
     record_assignment = dict(manifest.record_assignments)
     reconstructed_groups: dict[str, str] = {}
@@ -631,6 +766,71 @@ def audit_dataset_split(records: Sequence[SplitRecord], manifest: DatasetSplitMa
         reconstructed_groups.setdefault(key, record_assignment[record.record_id])
     if tuple(sorted(reconstructed_groups.items())) != manifest.group_assignments:
         raise DomainError("manifest group assignments do not match the frozen record keys")
+
+
+def _sealed_split(
+    ordered: tuple[SplitRecord, ...],
+    *,
+    mode: AnySplitMode,
+    seed: int,
+    fractions: SplitFractions,
+    require_nonempty: bool,
+    record_assignments: tuple[tuple[str, str], ...],
+    group_assignments: tuple[tuple[str, str], ...],
+) -> DatasetSplit:
+    """Sign, self-audit and return one complete assignment of ``ordered``."""
+
+    counts = {
+        split: sum(partition == split for _, partition in record_assignments)
+        for split in _PARTITIONS
+    }
+    group_counts = {
+        split: sum(partition == split for _, partition in group_assignments)
+        for split in _PARTITIONS
+    }
+    dataset_fingerprint = dataset_split_fingerprint(ordered)
+    allocation = _allocation_payload(
+        mode=mode,
+        seed=seed,
+        fractions=fractions,
+        require_nonempty=require_nonempty,
+        dataset_fingerprint=dataset_fingerprint,
+        record_assignments=record_assignments,
+        group_assignments=group_assignments,
+    )
+    allocation_fingerprint = _fingerprint(allocation)
+    unsigned = {
+        **allocation,
+        "schema": SPLIT_MANIFEST_SCHEMA,
+        "record_count": len(ordered),
+        "group_count": len(group_assignments),
+        "record_counts": counts,
+        "group_counts": group_counts,
+        "allocation_fingerprint": allocation_fingerprint,
+    }
+    manifest = DatasetSplitManifest(
+        mode=mode,
+        seed=seed,
+        fractions=fractions,
+        require_nonempty=require_nonempty,
+        dataset_fingerprint=dataset_fingerprint,
+        record_count=len(ordered),
+        group_count=len(group_assignments),
+        record_assignments=record_assignments,
+        group_assignments=group_assignments,
+        record_counts=tuple((split, counts[split]) for split in _PARTITIONS),
+        group_counts=tuple((split, group_counts[split]) for split in _PARTITIONS),
+        allocation_fingerprint=allocation_fingerprint,
+        manifest_fingerprint=_fingerprint(unsigned),
+    )
+    audit_dataset_split(ordered, manifest)
+    ids = {
+        split: tuple(
+            record_id for record_id, assigned in record_assignments if assigned == split
+        )
+        for split in _PARTITIONS
+    }
+    return DatasetSplit(ids["train"], ids["validation"], ids["test"], manifest)
 
 
 def build_dataset_split(
@@ -701,71 +901,230 @@ def build_dataset_split(
             for record in ordered
         )
     )
-    group_assignments = tuple(sorted(allocation.items()))
-    dataset_fingerprint = dataset_split_fingerprint(ordered)
-    allocation_fingerprint = _fingerprint(
-        _allocation_payload(
-            mode=mode,
-            seed=seed,
-            fractions=fractions,
-            require_nonempty=require_nonempty,
-            dataset_fingerprint=dataset_fingerprint,
-            record_assignments=record_assignments,
-            group_assignments=group_assignments,
-        )
-    )
-    unsigned = {
-        **_allocation_payload(
-            mode=mode,
-            seed=seed,
-            fractions=fractions,
-            require_nonempty=require_nonempty,
-            dataset_fingerprint=dataset_fingerprint,
-            record_assignments=record_assignments,
-            group_assignments=group_assignments,
-        ),
-        "schema": SPLIT_MANIFEST_SCHEMA,
-        "record_count": len(ordered),
-        "group_count": len(groups),
-        "record_counts": counts,
-        "group_counts": groups_per_partition,
-        "allocation_fingerprint": allocation_fingerprint,
-    }
-    manifest = DatasetSplitManifest(
+    return _sealed_split(
+        ordered,
         mode=mode,
         seed=seed,
         fractions=fractions,
         require_nonempty=require_nonempty,
-        dataset_fingerprint=dataset_fingerprint,
-        record_count=len(ordered),
-        group_count=len(groups),
         record_assignments=record_assignments,
-        group_assignments=group_assignments,
-        record_counts=tuple((split, counts[split]) for split in _PARTITIONS),
-        group_counts=tuple((split, groups_per_partition[split]) for split in _PARTITIONS),
-        allocation_fingerprint=allocation_fingerprint,
-        manifest_fingerprint=_fingerprint(unsigned),
+        group_assignments=tuple(sorted(allocation.items())),
     )
-    audit_dataset_split(ordered, manifest)
-    ids = {
-        split: tuple(
-            record_id for record_id, assigned in record_assignments if assigned == split
-        )
+
+
+def build_source_split(
+    records: Sequence[SplitRecord],
+    *,
+    mode: SourceSplitMode,
+    require_nonempty: bool = True,
+) -> DatasetSplit:
+    """Keep every record's declared partition and return a self-audited receipt.
+
+    The assignment uses no seed and no requested fractions: the receipt records
+    seed 0 and the realized fractions.  ``require_nonempty`` requires every one
+    of train, validation and test to keep at least one record.
+    """
+
+    if not isinstance(mode, SourceSplitMode):
+        raise TypeError("mode must be SourceSplitMode")
+    if not isinstance(require_nonempty, bool):
+        raise TypeError("require_nonempty must be bool")
+    ordered = _canonical_records(records)
+    record_assignments = tuple(
+        sorted((record.record_id, str(_mode_key(record, mode))) for record in ordered)
+    )
+    counts = {
+        split: sum(partition == split for _, partition in record_assignments)
         for split in _PARTITIONS
     }
-    return DatasetSplit(ids["train"], ids["validation"], ids["test"], manifest)
+    if counts["train"] == 0:
+        raise DomainError("a declared source split needs at least one training record")
+    if require_nonempty and any(count == 0 for count in counts.values()):
+        raise DomainError("a required nonempty declared partition contains no records")
+    return _sealed_split(
+        ordered,
+        mode=mode,
+        seed=0,
+        fractions=SplitFractions(
+            *(Fraction(counts[split], len(ordered)) for split in _PARTITIONS)
+        ),
+        require_nonempty=require_nonempty,
+        record_assignments=record_assignments,
+        group_assignments=tuple(
+            sorted(
+                (_encoded_group_key(mode, split), split)
+                for split in _PARTITIONS
+                if counts[split]
+            )
+        ),
+    )
+
+
+def _is_count(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+@dataclass(frozen=True, slots=True)
+class SourcePartitionAccount:
+    """Exact fate of the source rows that one declared partition published.
+
+    Every row is either rejected by preprocessing or an alias of exactly one
+    record.  ``rows_in_records`` counts the accepted rows whose record stays in
+    this partition; ``moved_rows`` counts accepted rows whose record went to a
+    higher-precedence partition because it merged with one of that partition's
+    rows.  ``records`` counts the records the partition holds, so
+    ``merged_rows = rows_in_records - records`` rows were absorbed by another
+    row of the same partition.
+    """
+
+    partition: str
+    source_rows: int
+    rejected_rows: int
+    records: int
+    rows_in_records: int
+    moved_rows: tuple[tuple[str, int], ...]
+
+    def __post_init__(self) -> None:
+        if self.partition not in _PARTITIONS:
+            raise DomainError("account partition must be train, validation or test")
+        counts = (self.source_rows, self.rejected_rows, self.records, self.rows_in_records)
+        if any(not _is_count(value) for value in counts):
+            raise DomainError("partition account counts must be nonnegative integers")
+        moved = tuple(self.moved_rows)
+        destinations = tuple(destination for destination, _ in moved)
+        if (
+            any(item not in _PARTITIONS or item == self.partition for item in destinations)
+            or len(set(destinations)) != len(destinations)
+            or any(not _is_count(count) or count == 0 for _, count in moved)
+        ):
+            raise DomainError("moved rows must name distinct other partitions, counts positive")
+        object.__setattr__(
+            self,
+            "moved_rows",
+            tuple(sorted(moved, key=lambda item: _PARTITIONS.index(item[0]))),
+        )
+        if self.records > self.rows_in_records or (self.records == 0) != (
+            self.rows_in_records == 0
+        ):
+            raise DomainError("partition records must hold at least one row each")
+        if self.source_rows != self.rejected_rows + self.rows_in_records + self.moved_row_count:
+            raise DomainError("partition account does not cover every source row exactly once")
+
+    @property
+    def moved_row_count(self) -> int:
+        return sum(count for _, count in self.moved_rows)
+
+    @property
+    def merged_rows(self) -> int:
+        return self.rows_in_records - self.records
+
+    @property
+    def rows_lost_to_merges(self) -> int:
+        return self.merged_rows + self.moved_row_count
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "partition": self.partition,
+            "source_rows": self.source_rows,
+            "rejected_rows": self.rejected_rows,
+            "records": self.records,
+            "rows_in_records": self.rows_in_records,
+            "merged_rows": self.merged_rows,
+            "moved_rows": dict(self.moved_rows),
+            "rows_lost_to_merges": self.rows_lost_to_merges,
+        }
+
+
+def account_source_split(
+    manifest: DatasetSplitManifest,
+    *,
+    row_partitions: Mapping[str, str],
+    record_rows: Mapping[str, Sequence[str]],
+    rejected_rows: Sequence[str],
+) -> tuple[SourcePartitionAccount, ...]:
+    """Account for every declared source row of a :class:`SourceSplitMode` receipt.
+
+    ``row_partitions`` maps each source row to its declared partition,
+    ``record_rows`` each record to the rows it merged, and ``rejected_rows``
+    lists the rows rejected before deduplication.  The three must partition the
+    rows exactly, and the receipt must equal the declared rule for every record.
+    """
+
+    if not isinstance(manifest, DatasetSplitManifest):
+        raise TypeError("manifest must be DatasetSplitManifest")
+    if not isinstance(manifest.mode, SourceSplitMode):
+        raise TypeError("only a declared source split has source-row accounting")
+    if any(partition not in _PARTITIONS for partition in row_partitions.values()):
+        raise DomainError("row partitions must be train, validation or test")
+    rejected = tuple(rejected_rows)
+    if len(set(rejected)) != len(rejected):
+        raise DomainError("a rejected row is listed twice")
+    record_of: dict[str, str] = {}
+    for record_id, rows in record_rows.items():
+        if not rows:
+            raise DomainError(f"record {record_id!r} has no source rows")
+        for row in rows:
+            if row in record_of:
+                raise DomainError(f"source row {row!r} belongs to two records")
+            record_of[row] = record_id
+    if set(record_of) & set(rejected):
+        raise DomainError("a source row is both rejected and accepted")
+    if set(record_of) | set(rejected) != set(row_partitions):
+        raise DomainError("records and rejections do not partition the declared source rows")
+    assignment = dict(manifest.record_assignments)
+    if set(assignment) != set(record_rows):
+        raise DomainError("record rows and the split receipt name different records")
+    for record_id, rows in record_rows.items():
+        declared = tuple(row_partitions[row] for row in rows)
+        if assignment[record_id] != upstream_partition(declared):
+            raise DomainError(
+                f"record {record_id!r} disagrees with its rows' declared partitions"
+            )
+    rejected_set = frozenset(rejected)
+    record_counts = dict(manifest.record_counts)
+    accounts = []
+    for partition in _PARTITIONS:
+        rows = tuple(row for row, declared in row_partitions.items() if declared == partition)
+        destinations = {split: 0 for split in _PARTITIONS}
+        for row in rows:
+            if row not in rejected_set:
+                destinations[assignment[record_of[row]]] += 1
+        accounts.append(
+            SourcePartitionAccount(
+                partition=partition,
+                source_rows=len(rows),
+                rejected_rows=sum(row in rejected_set for row in rows),
+                records=record_counts[partition],
+                rows_in_records=destinations[partition],
+                moved_rows=tuple(
+                    (split, count)
+                    for split, count in destinations.items()
+                    if split != partition and count
+                ),
+            )
+        )
+    return tuple(accounts)
 
 
 __all__ = [
     "SPLIT_MANIFEST_SCHEMA",
+    "UPSTREAM_PRECEDENCE",
+    "AnySplitMode",
     "DatasetSplit",
     "DatasetSplitManifest",
     "FrozenSplitKeys",
+    "SourcePartitionAccount",
+    "SourceSplitMode",
     "SplitFractions",
     "SplitMode",
     "SplitRecord",
+    "account_source_split",
+    "assert_source_assignment",
     "assert_split_no_leakage",
     "audit_dataset_split",
     "build_dataset_split",
+    "build_source_split",
     "dataset_split_fingerprint",
+    "parse_split_mode",
+    "upstream_partition",
 ]

@@ -240,7 +240,11 @@ class CoverResidualGauge:
         self._slices = layout._raw_parameter_slices  # type: ignore[attr-defined]
         self._raw_dimension = sum(len(r.coordinate_matrix) for r in rows)
         self.orbit_choices = tuple(certified_row_parameter_gauges(setting, row) for row in rows)
-        self.normalizer_maps = self._normalizer_maps(setting, cover, rows)
+        # normalizer_elements[i] = (W, w) is the coset representative whose action
+        # normalizer_maps[i] is; index 0 is the identity (review 2026-11-20, C3).
+        self.normalizer_maps, self.normalizer_elements = self._normalizer_maps(
+            setting, cover, rows
+        )
         reconstruction = np.zeros(
             (layout.intrinsic_dimension, self._raw_dimension),
             dtype=np.float64,  # type: ignore[attr-defined]
@@ -274,7 +278,9 @@ class CoverResidualGauge:
                 shift[dst.start + j] = a_shift[j]
         return RawAffineMap(tuple(map(tuple, matrix)), tuple(shift))
 
-    def _normalizer_maps(self, setting, cover, rows) -> tuple[RawAffineMap, ...]:  # type: ignore[no-untyped-def]
+    def _normalizer_maps(  # type: ignore[no-untyped-def]
+        self, setting, cover, rows
+    ) -> tuple[tuple[RawAffineMap, ...], tuple[AffineOperation, ...]]:
         identity = self._block_map(
             [
                 (
@@ -287,6 +293,7 @@ class CoverResidualGauge:
             ]
         )
         maps: list[RawAffineMap] = [identity]
+        elements = [AffineOperation(((1, 0, 0), (0, 1, 0), (0, 0, 1)))]
         all_rows = list(setting.wyckoff_positions.values())
         for g in self._normalizer(setting):
             if g.rotation == ((1, 0, 0), (0, 1, 0), (0, 0, 1)) and not any(g.translation):
@@ -331,7 +338,8 @@ class CoverResidualGauge:
                 free.remove(target)
                 blocks.append((k, target, image[1], image[2]))
             maps.append(self._block_map(blocks))
-        return tuple(maps)
+            elements.append(g)
+        return tuple(maps), tuple(elements)
 
     # -- certification ---------------------------------------------------------------
     def _raw_crystal(self, rows, cover, raw: FracVector) -> frozenset:  # type: ignore[no-untyped-def]

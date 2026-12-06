@@ -12,7 +12,7 @@ from __future__ import annotations
 import math
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +21,7 @@ import numpy as np
 from ._optional import require_torch
 from .basis_augmentation import BASIS_AUGMENTATIONS, cover_basis_augmentation
 from .catalogue import MINIMAL_CATALOGUE, CertifiedCatalogue
+from .cfm_targets import rao_blackwell_target, require_cfm_target
 from .composition import (
     Composition,
     CompositionDomain,
@@ -28,6 +29,11 @@ from .composition import (
     CompositionGrammar,
 )
 from .config import CrystalAtlasConfig
+from .cover_labels import (
+    CLASS_CANONICAL_V1,
+    DEFAULT_COVER_LABEL_POLICY,
+    require_cover_label_policy,
+)
 from .decoder import CrystalScaffold, ExactCrystalDecoder
 from .errors import (
     DomainError,
@@ -35,20 +41,33 @@ from .errors import (
     InvariantViolation,
     RecoverableGenerationError,
 )
+from .field_symmetrization import (
+    LinearQuotient,
+    ReynoldsFieldOutput,
+    average_output,
+    cover_linear_quotient,
+    quotient_tensors,
+    reynolds_rows,
+    symmetrized_velocity,
+)
 from .flow import (
     CFMLossTerms,
     CFMPathSample,
     FlowState,
     FlowVelocity,
+    anti_annealed_field,
     base_log_density,
     canonicalize_torus_validated,
     conditional_flow_matching_loss,
     conditional_flow_path,
+    conditional_flow_paths_padded,
     integrate_with_endpoint_estimate,
     log_density_transport,
     sample_dequantized_endpoint,
+    sample_dequantized_endpoint_and_noise,
     sample_product_base,
     shortest_coordinate_lift,
+    validate_period_basis_rows,
 )
 from .geometry import (
     ContinuousCover,
@@ -66,12 +85,14 @@ from .nn.bridge import (
     intrinsic_noise_covariance,
     intrinsic_noise_transform,
     lattice_pullback_metrics,
+    lattice_pullback_metrics_by_chart,
 )
 from .nn.composition import (
     CanonicalCompositionTransformer,
     CompositionTransformerConfig,
 )
 from .nn.cover_sampling import NeuralCoverSample, NeuralCoverSampler
+from .nn.cover_search import class_key, cover_class
 from .nn.field import (
     IntrinsicFieldConfig,
     IntrinsicGeometryField,
@@ -105,6 +126,26 @@ LAYOUT_CACHE_SIZE = 4096
 VALIDATED_TARGET_CACHE_SIZE = 65536
 INTRINSIC_KERNELS = frozenset({"fractional-v1", "cartesian-v2"})
 GEOMETRY_SAMPLERS: tuple[str, ...] = ("bucket-v1", "mixed-v1")
+GEOMETRY_PATH_BATCHINGS: tuple[str, ...] = (
+    "per-record-v1", "batched-v1", "batched-v2", "batched-v3", "batched-v4"
+)
+"""How :meth:`LearnedCrystalGenerator.geometry_cfm_objective_padded` builds its paths.
+
+``batched-v1`` keeps every draw of ``per-record-v1``; ``batched-v2`` (owner decision
+2026-11-28) also draws each record's residual action from a CPU stream, as uniform digits of
+its :class:`~crystalatlas.residual_gauge.ResidualActionTable`: the same law (uniform on the
+certified residual group), a different random stream, and no host read per record.
+``batched-v3`` (2026-12-01) is ``batched-v1`` with the residual draws issued in the same
+order and with the same calls but read back once per batch instead of once per draw: the same
+numbers and the same operations, so the same losses bit for bit, without a host
+synchronization per draw on a device generator.  ``batched-v4`` (2026-12-01) keeps the draws
+and paths of ``batched-v3`` and expands the batch with one :class:`PaddedCoverPlan`
+(``chart_rows="per-row-v1"``): the chart metrics, the torus canonicalization and the
+current-state lattice metrics are each one
+batched call for the whole batch (the Loewner bounds, which differ by cover, as per-row
+tensors) instead of one call per record or per distinct bound, so the losses equal
+``batched-v3`` to rounding, not bit for bit.
+"""
 """Geometry ODE batching of :meth:`LearnedCrystalGenerator.sample`.
 
 ``bucket-v1`` solves one RK4 problem per topology bucket.  ``mixed-v1`` solves
@@ -220,6 +261,66 @@ def _require_basis_augmentation(name: str, probability: float) -> None:
 """Covers whose layouts one model keeps; each layout is exact and read-only."""
 
 
+def _require_cfm_target(name: str, coupling: str = "independent") -> None:
+    """Refuse an unknown CFM target, and the conditional target under a coupling.
+
+    ``rao-blackwell-v1`` (review 2026-11-20, M2; :mod:`crystalatlas.cfm_targets`)
+    needs ``z_0`` and ``eta_0`` drawn independently of the record and its noise;
+    ``gauge-ot-v1`` pairs them.
+    """
+
+    require_cfm_target(name)
+    if name == "rao-blackwell-v1" and coupling != "independent":
+        raise DomainError("cfm_target rao-blackwell-v1 needs the independent coupling")
+
+
+def _draw_endpoint(
+    keep_noise: bool, z_data: Tensor, eta_data: Tensor, period: Tensor, **kwargs: Any
+) -> tuple[FlowState, Tensor | None]:
+    """The dequantized endpoint, with its unwrapped torus noise when ``keep_noise``.
+
+    Both samplers make the same draws.  Only the ``cartesian-v2`` conditional target
+    reads the noise, so every other objective makes the legacy call.
+    """
+
+    if keep_noise:
+        return sample_dequantized_endpoint_and_noise(z_data, eta_data, period, **kwargs)
+    return sample_dequantized_endpoint(z_data, eta_data, period, **kwargs), None
+
+
+def _pad_rows(rows: Sequence[Tensor], width: int) -> Tensor:
+    """Stack 1-D rows into ``[B, width]``, zero-padded on the right: a copy, bit for bit."""
+
+    if width == 0:
+        return rows[0].new_zeros(len(rows), 0)
+    stacked = torch.nn.utils.rnn.pad_sequence(list(rows), batch_first=True)
+    if stacked.shape != (len(rows), width):
+        raise InvariantViolation("padded rows disagree with the layout width")
+    return stacked
+
+
+def _cfm_losses(
+    prediction: FlowVelocity,
+    sampled: FlowVelocity,
+    conditional: FlowVelocity | None,
+    **kwargs: Any,
+) -> tuple[CFMLossTerms, CFMLossTerms | None]:
+    """The loss against the declared target and, under ``rao-blackwell-v1``, also
+    the loss of the same prediction against the sampled target ``U``."""
+
+    loss = conditional_flow_matching_loss(
+        prediction, sampled if conditional is None else conditional, return_terms=True, **kwargs
+    )
+    if not isinstance(loss, CFMLossTerms):  # pragma: no cover - static contract
+        raise AssertionError("CFM loss did not return its requested terms")
+    if conditional is None:
+        return loss, None
+    reference = conditional_flow_matching_loss(prediction, sampled, return_terms=True, **kwargs)
+    if not isinstance(reference, CFMLossTerms):  # pragma: no cover - static contract
+        raise AssertionError("CFM loss did not return its requested terms")
+    return loss, reference
+
+
 class CrystalAtlasModel(nn.Module):
     """One shared parameter collection for all three generation modes."""
 
@@ -292,6 +393,7 @@ class CrystalAtlasModel(nn.Module):
                     GROUP_DESCRIPTOR_DIM if model.selector_symmetry_descriptors else 0
                 ),
                 element_embedding=model.element_embedding,
+                factorization=model.selector_factorization,
             ),
             group_descriptors=descriptors,
         )
@@ -317,6 +419,10 @@ class CrystalAtlasModel(nn.Module):
                 include_lattice_frame_carriers=(model.geometry_include_lattice_frame_carriers),
                 normalization_epsilon=model.geometry_normalization_epsilon,
                 lattice_head=model.geometry_lattice_head,
+                time_features=model.geometry_time_features,
+                lattice_gain_schedule=model.geometry_lattice_gain_schedule,
+                lattice_gain_sigma=model.geometry_lattice_gain_sigma,
+                lattice_linear_growth_bound=model.geometry_lattice_linear_growth_bound,
                 local_vector_normalization=model.geometry_local_vector_normalization,
                 radial_gaussian_widths=model.geometry_radial_gaussian_widths,
                 pair_carrier_smoothing_length=model.geometry_pair_carrier_smoothing_length,
@@ -546,6 +652,11 @@ class GeometryCFMResult:
     loss: CFMLossTerms
     path: CFMPathSample
     prediction: FlowVelocity
+    conditional_target: FlowVelocity | None = None
+    """``rao-blackwell-v1`` only: ``E[U | X, m]``, the target of ``loss``.  The sampled
+    target ``U`` stays in ``path.target_velocity``."""
+    sampled_loss: CFMLossTerms | None = None
+    """``rao-blackwell-v1`` only: the same prediction against ``U``."""
 
 
 @dataclass(frozen=True)
@@ -559,6 +670,10 @@ class GeometryCFMBatchResult:
     """``gauge-ot-v1`` only: mean assigned cost against the identity pairing's, the
     number of single-cover assignment blocks and the fraction of records whose
     cost minimized over the whole residual group."""
+    conditional_target: FlowVelocity | None = None
+    """``rao-blackwell-v1`` only, as in :class:`GeometryCFMResult`."""
+    sampled_loss: CFMLossTerms | None = None
+    """``rao-blackwell-v1`` only, as in :class:`GeometryCFMResult`."""
 
 
 @dataclass(frozen=True)
@@ -576,6 +691,10 @@ class GeometryCFMPaddedResult:
     lattice_dimensions: Tensor
     intrinsic_dimensions: Tensor
     atom_counts: Tensor
+    conditional_target: FlowVelocity | None = None
+    """``rao-blackwell-v1`` only: ``E[U | X, m]``, padded like ``prediction``."""
+    sampled_loss: CFMLossTerms | None = None
+    """``rao-blackwell-v1`` only: the same prediction against ``U``."""
 
 
 def _layout_batch_signature(layout: IntrinsicCoverLayout) -> tuple[object, ...]:
@@ -618,6 +737,9 @@ class LearnedCrystalGenerator:
         allow_untrained: bool = False,
         geometry_sampler: str = "bucket-v1",
         start_min_separation: float | None = None,
+        sampling_ode_steps: int | None = None,
+        cover_label_policy: str = DEFAULT_COVER_LABEL_POLICY,
+        velocity_anti_annealing: tuple[float, float] | None = None,
     ) -> None:
         if not isinstance(model, CrystalAtlasModel):
             raise TypeError("model must be a CrystalAtlasModel")
@@ -669,6 +791,9 @@ class LearnedCrystalGenerator:
         self.allow_untrained = bool(allow_untrained)
         self.geometry_sampler = geometry_sampler
         self.start_min_separation = start_min_separation
+        self.sampling_ode_steps = sampling_ode_steps
+        self.velocity_anti_annealing = velocity_anti_annealing
+        self.cover_label_policy = cover_label_policy
         self._cover_sampler = model.cover_sampler()
         # Exact caches (GPU profiling: re-validation 29%, bridge construction ~10%
         # of a batch-64 step; target re-encoding later 13%).  All are deterministic
@@ -677,6 +802,9 @@ class LearnedCrystalGenerator:
         self._bridges: OrderedDict[tuple[object, ...], TorchCoverGeometry] = OrderedDict()
         self._encoded_targets: OrderedDict[
             tuple[object, ...], tuple[np.ndarray, np.ndarray]
+        ] = OrderedDict()
+        self._encoded_target_tensors: OrderedDict[
+            tuple[object, ...], tuple[np.ndarray, tuple[Tensor, Tensor]]
         ] = OrderedDict()
         self._noise_transforms: OrderedDict[tuple[object, ...], np.ndarray] = OrderedDict()
         self._coupling_metric_cache: dict[tuple[object, ...], tuple[Tensor, Tensor]] = {}
@@ -721,10 +849,22 @@ class LearnedCrystalGenerator:
         """
 
         encoded = self._encoded_arrays(layout, scaffold, metric)
-        return (
-            torch.tensor(encoded[0], dtype=dtype, device=device),
-            torch.tensor(encoded[1], dtype=dtype, device=device),
-        )
+        # The device tensors are kept as well (one host-to-device copy per target and
+        # device, not per call); every call returns clones, so no consumer aliases them.
+        key = (id(encoded[0]), id(encoded[1]), str(device), dtype)
+        cached = self._encoded_target_tensors.get(key)
+        if cached is None or cached[0] is not encoded[0]:
+            tensors = (
+                torch.tensor(encoded[0], dtype=dtype, device=device),
+                torch.tensor(encoded[1], dtype=dtype, device=device),
+            )
+            cached = (encoded[0], tensors)
+            self._encoded_target_tensors[key] = cached
+            if len(self._encoded_target_tensors) > VALIDATED_TARGET_CACHE_SIZE:
+                self._encoded_target_tensors.popitem(last=False)
+        else:
+            self._encoded_target_tensors.move_to_end(key)
+        return cached[1][0].clone(), cached[1][1].clone()
 
     def _encoded_arrays(
         self, layout: IntrinsicCoverLayout, scaffold: CrystalScaffold, metric: np.ndarray
@@ -882,6 +1022,7 @@ class LearnedCrystalGenerator:
         map_location: Any = "cpu",
         geometry_sampler: str = "bucket-v1",
         start_min_separation: float | None = None,
+        cover_label_policy: str = DEFAULT_COVER_LABEL_POLICY,
     ) -> LearnedCrystalGenerator:
         """Load, validate, bind, and return a trained inference generator."""
 
@@ -903,6 +1044,7 @@ class LearnedCrystalGenerator:
             validated_checkpoint=receipt,
             geometry_sampler=geometry_sampler,
             start_min_separation=start_min_separation,
+            cover_label_policy=cover_label_policy,
         )
 
     @property
@@ -944,6 +1086,69 @@ class LearnedCrystalGenerator:
 
         return self._start_min_separation
 
+    @property
+    def sampling_ode_steps(self) -> int | None:
+        """Opt-in RK4 step count of sampling (review 2026-11-20, M3); ``None`` is the default.
+
+        ``None`` integrates with ``NumericsConfig.ode_steps``, the declared numerical
+        contract, bit for bit.  A positive integer replaces that count in both
+        geometry samplers and nowhere else, as a diagnostic of the integration
+        error (for example 64 against 96 and 128 steps).  The likelihood path
+        keeps its own ``num_steps`` argument.
+        """
+
+        return self._sampling_ode_steps
+
+    @sampling_ode_steps.setter
+    def sampling_ode_steps(self, value: int | None) -> None:
+        if value is not None and (
+            isinstance(value, bool) or not isinstance(value, int) or value < 1
+        ):
+            raise DomainError("sampling_ode_steps must be None or a positive integer")
+        self._sampling_ode_steps: int | None = value
+
+    @property
+    def velocity_anti_annealing(self) -> tuple[float, float] | None:
+        """Opt-in ``(s_lattice, s_torus)`` of sampling (review 2026-12-06, 5.3(d)).
+
+        ``None`` (the default) integrates the learned field.  A pair of finite
+        nonnegative scales integrates ``(1 + s t) v_t`` per block in both geometry
+        samplers (:func:`~crystalatlas.flow.anti_annealed_field`), a mode-seeking,
+        biased sampler that a result must declare.  ``(0, 0)`` equals the default bit
+        for bit.  The likelihood path never uses it.
+        """
+
+        return self._velocity_anti_annealing
+
+    @velocity_anti_annealing.setter
+    def velocity_anti_annealing(self, value: tuple[float, float] | None) -> None:
+        if value is not None:
+            if (
+                not isinstance(value, tuple)
+                or len(value) != 2
+                or any(
+                    isinstance(item, bool) or not isinstance(item, (int, float))
+                    for item in value
+                )
+                or any(not math.isfinite(item) or item < 0.0 for item in value)
+            ):
+                raise DomainError(
+                    "velocity_anti_annealing must be None or two finite nonnegative scales"
+                )
+            value = (float(value[0]), float(value[1]))
+        self._velocity_anti_annealing: tuple[float, float] | None = value
+
+    def _sampling_field(self, field):  # type: ignore[no-untyped-def]
+        if self._velocity_anti_annealing is None:
+            return field
+        lattice, torus = self._velocity_anti_annealing
+        return anti_annealed_field(field, lattice=lattice, torus=torus)
+
+    def _ode_steps(self) -> int:
+        if self._sampling_ode_steps is not None:
+            return self._sampling_ode_steps
+        return self.model.scientific_config.numerics.ode_steps
+
     @start_min_separation.setter
     def start_min_separation(self, value: float | None) -> None:
         if value is None:
@@ -957,6 +1162,80 @@ class LearnedCrystalGenerator:
         ):
             raise DomainError("start_min_separation must be None or a positive finite length")
         self._start_min_separation = float(value)
+
+    @property
+    def cover_label_policy(self) -> str:
+        """Opt-in cover label policy of sampling (review 2026-11-20, C1 Fix A).
+
+        ``origin-rule-v1``, the default, passes every cover to the geometry as
+        drawn, bit for bit.  Under ``class-canonical-v1`` every cover, drawn by
+        the selector or given to :meth:`sample_given_covers`, is replaced by the
+        canonical member ``alpha_bar`` of its proper-normalizer class
+        (:func:`crystalatlas.cover_labels.class_canonical_cover`) before the
+        geometry is sampled, and its record describes ``alpha_bar`` (rows,
+        occupation).  Geometry, decoding, table counts, deduplication and
+        :meth:`select_map_sample` therefore see one member per class.  The map
+        draws no random number, so every stream is unchanged.
+
+        The law of the returned covers is the class law
+        ``pi([alpha_bar] | c) = sum_{alpha in [alpha_bar]} pi(alpha | c)``, and
+        ``NeuralCoverSample.log_probability`` is its logarithm, computed exactly
+        by teacher-forcing every member
+        (:func:`crystalatlas.nn.cover_search.cover_class`, once per distinct
+        class of a request).  The member's own ``log pi(alpha_bar | c)`` is
+        :meth:`NeuralCoverSampler.cover_log_probability`; the difference
+        ``log pi([alpha_bar] | c) - log pi(alpha_bar | c)
+        = -log pi(alpha_bar | [alpha_bar], c) >= 0`` is the label term of the C1
+        decomposition, which training on class-canonical records drives to
+        zero.  ``SampleScore.log_joint`` is then the exact log density of this
+        sampler's output, and samples of one class carry one mass, as
+        :meth:`select_map_sample` requires.  Under a primitive-count condition
+        the acceptance normalizer is still not computed (one constant per
+        request).  :meth:`sample_geometry_given_cover` takes its cover as given.
+        A model trained on a class-canonical store has seen canonical tables
+        only, so sample it under the same policy.
+        """
+
+        return self._cover_label_policy
+
+    @cover_label_policy.setter
+    def cover_label_policy(self, value: str) -> None:
+        self._cover_label_policy = require_cover_label_policy(value)
+
+    def _class_canonical_sample(
+        self,
+        composition: Composition,
+        drawn: NeuralCoverSample,
+        *,
+        primitive_atom_count: int | None,
+        device: torch.device,
+        classes: dict[tuple[object, ...], NeuralCoverSample],
+    ) -> NeuralCoverSample:
+        """The record of the canonical member of ``drawn``'s class, with the class mass."""
+
+        sampler = self._cover_sampler
+        key = (
+            composition.support,
+            composition.coefficients,
+            primitive_atom_count,
+            *class_key(sampler, drawn.cover),
+        )
+        record = classes.get(key)
+        if record is None:
+            members = cover_class(
+                sampler, composition, drawn.cover, primitive_atom_count=primitive_atom_count
+            )
+            canonical = sampler.cover_sample(
+                composition,
+                members.canonical,
+                primitive_atom_count=primitive_atom_count,
+                device=device,
+            )
+            record = replace(canonical, log_probability=members.log_mass)
+            classes[key] = record
+        return replace(
+            record, generic_translation_rejections=drawn.generic_translation_rejections
+        )
 
     def _reject_close_starts(
         self,
@@ -1361,6 +1640,100 @@ class LearnedCrystalGenerator:
             torch.as_tensor(shift, dtype=dtype, device=device),
         )
 
+    def _issue_residual_draws(
+        self,
+        layout: IntrinsicCoverLayout,
+        *,
+        generator: torch.Generator | None,
+        device: torch.device,
+    ) -> list[Tensor]:
+        """The random calls of :meth:`_sample_residual_torus_action`, not read back.
+
+        The same calls with the same arguments in the same order: the permutation's
+        ``randperm`` per identical-orbit group, then ``relabel-v1``'s P-1 sign bits, or the
+        normalizer gauge's per-orbit indices and its automorphism index.  A random call's
+        values depend only on the generator state and the call, so
+        :meth:`_resolve_residual_draws` rebuilds exactly the legacy action.
+        """
+
+        draws = [
+            torch.randperm(len(group), generator=generator, device=device).detach()
+            for group in layout.residual_orbit_groups
+        ]
+        kind = self.model.scientific_config.model.geometry_residual_gauge
+        if kind == "relabel-v1":
+            if layout.setting.key == "P-1":
+                for row in layout.positions:
+                    if row.dimension:
+                        draws.append(
+                            torch.randint(0, 2, (), generator=generator, device=device)
+                        )
+            return draws
+        gauge = cover_residual_gauge(layout, improper=kind == "normalizer-v3")
+        for choices in gauge.orbit_choices:
+            draws.append(torch.randint(len(choices), (), generator=generator, device=device))
+        draws.append(
+            torch.randint(len(gauge.normalizer_maps), (), generator=generator, device=device)
+        )
+        return draws
+
+    def _resolve_residual_draws(
+        self,
+        layouts: Sequence[IntrinsicCoverLayout],
+        pending: Sequence[Sequence[Tensor]],
+        *,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> list[tuple[Tensor, Tensor | None]]:
+        """The actions of :meth:`_sample_residual_torus_action` from issued draws.
+
+        One host read for the whole batch; the values are then consumed in issue order by
+        the legacy construction (permutation, then signs or gauge indices).
+        """
+
+        flat = [draw.reshape(-1) for draws in pending for draw in draws]
+        values = torch.cat(flat).cpu().tolist() if flat else []
+        cursor = 0
+        kind = self.model.scientific_config.model.geometry_residual_gauge
+        actions: list[tuple[Tensor, Tensor | None]] = []
+        for layout in layouts:
+            permutation = list(range(len(layout.cover.orbits)))
+            for group in layout.residual_orbit_groups:
+                order = values[cursor : cursor + len(group)]
+                cursor += len(group)
+                for new_slot, old_offset in zip(group, order, strict=True):
+                    permutation[new_slot] = group[old_offset]
+            if kind == "relabel-v1":
+                signs = [1] * len(layout.cover.orbits)
+                if layout.setting.key == "P-1":
+                    for index, row in enumerate(layout.positions):
+                        if row.dimension:
+                            signs[index] = 1 if values[cursor] == 0 else -1
+                            cursor += 1
+                actions.append((
+                    torch.as_tensor(
+                        layout.residual_action_matrix(
+                            tuple(permutation), orbit_signs=tuple(signs)
+                        ),
+                        dtype=dtype,
+                        device=device,
+                    ),
+                    None,
+                ))
+                continue
+            gauge = cover_residual_gauge(layout, improper=kind == "normalizer-v3")
+            orbit_indices = values[cursor : cursor + len(gauge.orbit_choices)]
+            cursor += len(gauge.orbit_choices)
+            matrix, shift = gauge.eta_action(orbit_indices, tuple(permutation), values[cursor])
+            cursor += 1
+            actions.append((
+                torch.as_tensor(matrix, dtype=dtype, device=device),
+                torch.as_tensor(shift, dtype=dtype, device=device),
+            ))
+        if cursor != len(values) or len(pending) != len(layouts):
+            raise InvariantViolation("issued residual draws do not match their records")
+        return actions
+
     @staticmethod
     def _sample_residual_signs(
         layout: IntrinsicCoverLayout,
@@ -1495,10 +1868,10 @@ class LearnedCrystalGenerator:
             )
         velocity = self._batched_velocity(covers, bridges, device, dtype)
         final = integrate_with_endpoint_estimate(
-            velocity,
+            self._sampling_field(velocity),
             initial,
             period,
-            num_steps=self.model.scientific_config.numerics.ode_steps,
+            num_steps=self._ode_steps(),
             terminal_time=self.model.scientific_config.numerics.ode_terminal_time,
         )
         z_values = final.z.detach().cpu().numpy()
@@ -1507,6 +1880,38 @@ class LearnedCrystalGenerator:
             ContinuousGeometry(z_values[index], eta_values[index])
             for index in range(len(covers))
         )
+
+    def _field_quotient(
+        self, cover: IntrinsicCoverLayout | TorchCoverGeometry
+    ) -> LinearQuotient | None:
+        """``Gamma_lin`` of a cover (layout or bridge) under ``reynolds-v1``.
+
+        ``None``, no average, under the default; the cover is then not read.
+        """
+
+        model = self.model.scientific_config.model
+        if model.geometry_field_symmetrization == "none":
+            return None
+        layout = cover.layout if isinstance(cover, TorchCoverGeometry) else cover
+        return cover_linear_quotient(layout, model.geometry_residual_gauge)
+
+    def _shared_field_quotient(
+        self, bridges: Sequence[TorchCoverGeometry]
+    ) -> LinearQuotient | None:
+        """The one ``Gamma_lin`` of a topology bucket (its signature fixes the actions)."""
+
+        quotient = self._field_quotient(bridges[0])
+        for bridge in bridges[1:]:
+            other = self._field_quotient(bridge)
+            if other is not quotient and (
+                other is None
+                or quotient is None
+                or other.matrices.shape != quotient.matrices.shape
+                or not np.array_equal(other.matrices, quotient.matrices)
+                or not np.array_equal(other.shifts, quotient.shifts)
+            ):
+                raise InvariantViolation("covers of one topology bucket disagree on Gamma_lin")
+        return quotient
 
     def _candidate_capacity(self, bridge: TorchCoverGeometry, dtype: torch.dtype) -> int:
         """Largest number of candidates of one topology that one field call may hold."""
@@ -1520,6 +1925,10 @@ class LearnedCrystalGenerator:
         capacity = int(
             field.transformer.maximum_batch_size(atom_count=bridge.atom_count, dtype=dtype)
         )
+        quotient = self._field_quotient(bridge)
+        if quotient is not None:
+            # reynolds-v1: every candidate costs |Gamma_lin| rows of the field call.
+            capacity //= quotient.order
         if capacity == 0:
             raise DomainError(
                 "one geometry candidate exceeds the configured dense pair/workspace budget"
@@ -1570,7 +1979,13 @@ class LearnedCrystalGenerator:
                 lattice_commutant_basis=expanded.lattice_commutant_basis,
             )
 
-        return velocity
+        quotient = self._field_quotient(bridge)
+        if quotient is None:
+            return velocity
+        # reynolds-v1: the exact average over Gamma_lin, one field call of B K rows.
+        return symmetrized_velocity(
+            velocity, quotient_tensors(quotient, dtype=dtype, device=device)
+        )
 
     def _batched_velocity(
         self,
@@ -1580,13 +1995,17 @@ class LearnedCrystalGenerator:
         dtype: torch.dtype,
         *,
         per_member: bool = False,
+        symmetrize: bool = True,
     ) -> Callable[[Tensor, Tensor, Tensor], object]:
         """The field as a function of ``(t, z[B, d_z], eta[B, d_eta])`` for one bucket.
 
         Several members of one cover share one batched bridge expansion unless
         ``per_member`` asks for the reference path, which expands every member
         with its own bridge call.  A single member always takes the reference
-        path, so single-candidate results do not depend on this choice.
+        path, so single-candidate results do not depend on this choice.  Under
+        ``reynolds-v1`` the field is averaged over ``Gamma_lin`` (member ``b``,
+        class ``k`` is row ``b K + k`` of the reference path); ``symmetrize=False``
+        returns the unaveraged rows that average reads.
         """
 
         if (
@@ -1596,6 +2015,20 @@ class LearnedCrystalGenerator:
             and all(cover == covers[0] for cover in covers)
         ):
             return self._single_cover_velocity(covers[0], bridges[0], device, dtype)
+        quotient = self._shared_field_quotient(bridges) if symmetrize else None
+        if quotient is not None:
+            order = quotient.order
+            rows = self._batched_velocity(
+                tuple(cover for cover in covers for _ in range(order)),
+                tuple(bridge for bridge in bridges for _ in range(order)),
+                device,
+                dtype,
+                per_member=True,
+                symmetrize=False,
+            )
+            return symmetrized_velocity(
+                rows, quotient_tensors(quotient, dtype=dtype, device=device)
+            )
         composition_numbers = torch.stack(
             [
                 torch.as_tensor(cover.composition.support, dtype=torch.long, device=device)
@@ -1637,6 +2070,128 @@ class LearnedCrystalGenerator:
             )
 
         return velocity
+
+    def _reynolds_packed_field(
+        self,
+        field: Any,
+        bridges: Sequence[TorchCoverGeometry],
+        quotient: LinearQuotient,
+        composition_numbers: Tensor,
+        composition_counts: Tensor,
+    ) -> Callable[[Tensor, Tensor, Tensor], ReynoldsFieldOutput]:
+        """``reynolds-v1`` field of ``B`` packed states of one topology (the objectives).
+
+        One call of ``field`` on ``B K`` rows: member ``b`` at ``gamma_k . q_b`` is row
+        ``b K + k``, expanded by its own bridge, with its composition.  Returns the
+        averaged velocities and each member's own coordinate metric.
+        """
+
+        order = quotient.order
+        row_bridges = tuple(bridge for bridge in bridges for _ in range(order))
+        tensors = None
+
+        def evaluate(time: Tensor, z: Tensor, eta: Tensor) -> ReynoldsFieldOutput:
+            nonlocal tensors
+            if tensors is None:
+                tensors = quotient_tensors(quotient, dtype=z.dtype, device=z.device)
+            rows = tensors.rows(len(bridges))
+            z_rows, eta_rows = rows.states(z, eta)
+            with torch.autocast(device_type=z.device.type, enabled=False):
+                if all(bridge is row_bridges[0] for bridge in row_bridges):
+                    expanded = row_bridges[0].forward_batch(z_rows, eta_rows)
+                else:
+                    records = [
+                        bridge(z_rows[index], eta_rows[index])
+                        for index, bridge in enumerate(row_bridges)
+                    ]
+                    expanded = TorchExpandedGeometry(
+                        **{
+                            name: (
+                                records[0].lattice_commutant_basis
+                                if name == "lattice_commutant_basis"
+                                else torch.stack([getattr(item, name) for item in records])
+                            )
+                            for name in TorchExpandedGeometry.__dataclass_fields__
+                        }
+                    )
+            output = field(
+                rows.times(time),
+                z_rows,
+                eta_rows,
+                None,
+                atomic_numbers=expanded.atomic_numbers,
+                atom_features=expanded.atom_features,
+                fractional_coordinates=expanded.fractional_coordinates,
+                lattice=expanded.lattice,
+                bounded_lattice_coordinates=expanded.bounded_lattice_coordinates,
+                jacobian_cartesian=expanded.jacobian_cartesian,
+                composition_atomic_numbers=composition_numbers[rows.owner],
+                composition_counts=composition_counts[rows.owner],
+                lattice_commutant_basis=expanded.lattice_commutant_basis,
+            )
+            return average_output(rows, output)
+
+        return evaluate
+
+    def _reynolds_padded_field(
+        self,
+        field: Any,
+        bridges: Sequence[TorchCoverGeometry],
+        quotients: Sequence[LinearQuotient],
+        *,
+        width: int,
+        composition_context: Tensor | None = None,
+        composition_numbers: Tensor | None = None,
+        composition_counts: Tensor | None = None,
+    ) -> Callable[[Tensor, Tensor, Tensor], ReynoldsFieldOutput]:
+        """``reynolds-v1`` field of padded states of any covers (``mixed-v1``, padded CFM).
+
+        Member ``b`` owns ``K_b`` consecutive rows, one per class of its own
+        ``Gamma_lin``; every row is expanded by one :class:`PaddedCoverPlan` of the
+        rows' bridges and read in one :meth:`IntrinsicGeometryField.forward_padded`
+        call.  ``width`` is the members' padded torus width.  Composition enters as
+        encoded contexts or as raw values per member.
+        """
+
+        device, dtype = self._device_dtype()
+        rows = reynolds_rows(quotients, width, dtype=dtype, device=device)
+        owner = rows.owner
+        plan = PaddedCoverPlan(
+            tuple(bridges[index] for index in owner.tolist()), dtype=dtype, device=device
+        )
+        context = None if composition_context is None else composition_context[owner]
+        numbers = None if composition_numbers is None else composition_numbers[owner]
+        counts = None if composition_counts is None else composition_counts[owner]
+        commutant = (
+            plan.lattice_commutant_basis
+            if field.config.lattice_head == "commutant-v2"
+            else None
+        )
+
+        def evaluate(time: Tensor, z: Tensor, eta: Tensor) -> ReynoldsFieldOutput:
+            z_rows, eta_rows = rows.states(z, eta)
+            expanded = plan.expand(z_rows, eta_rows)
+            output = field.forward_padded(
+                rows.times(time),
+                z_rows,
+                eta_rows,
+                context,
+                atomic_numbers=plan.atomic_numbers,
+                atom_mask=plan.atom_mask,
+                atom_features=plan.atom_features,
+                fractional_coordinates=expanded.fractional_coordinates,
+                lattice=expanded.lattice,
+                bounded_lattice_coordinates=expanded.bounded_lattice_coordinates,
+                jacobian_cartesian=expanded.jacobian_cartesian,
+                lattice_dimensions=plan.lattice_dimensions,
+                intrinsic_dimensions=plan.intrinsic_dimensions,
+                composition_atomic_numbers=numbers,
+                composition_counts=counts,
+                lattice_commutant_basis=commutant,
+            )
+            return average_output(rows, output)
+
+        return evaluate
 
     def geometry_log_density(
         self,
@@ -1901,6 +2456,67 @@ class LearnedCrystalGenerator:
         finally:
             self.model.train(was_training)
 
+    def sample_given_covers(
+        self,
+        request: GenerationRequest[Composition],
+        cover_samples: Sequence[NeuralCoverSample],
+    ) -> tuple[LearnedGenerationTrace, ...]:
+        """Sample every attempt of a CSP request on a cover chosen by the caller.
+
+        Review 2026-11-20 (M6): the CSP protocol may spend its attempts on
+        chosen covers, for example the exact top-K normalizer classes, instead
+        of i.i.d. selector draws.  Attempt ``i`` keeps every random stream of
+        :meth:`sample` (reported seed, composition, geometry generator); only
+        its cover draw is replaced by ``cover_samples[i]``.  With the covers that
+        :meth:`sample` itself draws, the traces are identical.  The request must
+        be a CSP request and every cover must belong to its composition
+        (:meth:`NeuralCoverSampler.cover_sample` builds the records).  Under a
+        primitive-count condition every cover must lie in the conditioned
+        sampler's support: ``nu |c| = I_G N_prim`` and a generic hidden
+        translation index of one (:meth:`_meets_primitive_count`).
+        """
+
+        if request.mode is not GenerationMode.CSP:
+            raise DomainError("sample_given_covers requires a CSP request")
+        covers = tuple(cover_samples)
+        if len(covers) != request.samples:
+            raise DomainError("sample_given_covers needs one cover sample per attempt")
+        for item in covers:
+            if not isinstance(item, NeuralCoverSample):
+                raise TypeError("cover_samples must hold NeuralCoverSample records")
+            if item.cover.composition != request.composition:
+                raise DomainError("every given cover must belong to the request's composition")
+            if request.primitive_atom_count is not None and not self._meets_primitive_count(
+                item.cover, request.primitive_atom_count
+            ):
+                raise DomainError(
+                    "a given cover violates the request's primitive-count condition"
+                )
+        device, _ = self._device_dtype()
+        self._assert_checkpoint_unchanged()
+        was_training = self.model.training
+        self.model.eval()
+        try:
+            return self._sample_in_eval_mode(request, device, cover_samples=covers)
+        finally:
+            self.model.train(was_training)
+
+    def _meets_primitive_count(self, cover: ContinuousCover, count: int) -> bool:
+        """``nu |c| = I_G N_prim`` and generic hidden translation index one.
+
+        This is the support of :meth:`NeuralCoverSampler.sample` under
+        ``primitive_atom_count = count``: its masks enforce the count and its
+        rejection step the index.
+        """
+
+        from .cover_legality import generic_hidden_translation_index
+
+        catalogue = self._cover_sampler.catalogue
+        conventional = cover.nu * cover.composition.total_atoms
+        return conventional == catalogue.get(cover.space_group).centering_index * count and (
+            generic_hidden_translation_index(cover, catalogue) == 1
+        )
+
     def _integrate_members(
         self,
         covers: tuple[ContinuousCover, ...],
@@ -1951,7 +2567,8 @@ class LearnedCrystalGenerator:
         Members are taken in ascending atom count, so a chunk is exactly as
         wide as its newest member and holds at most :meth:`_mixed_capacity`
         crystals of that width.  A member that exceeds the budget alone is its
-        own chunk; :meth:`_integrate_mixed_chunk` refuses it.
+        own chunk; :meth:`_integrate_mixed_chunk` refuses it.  Under
+        ``reynolds-v1`` a member fills ``|Gamma_lin|`` rows of the field call.
         """
 
         order = sorted(
@@ -1959,12 +2576,17 @@ class LearnedCrystalGenerator:
         )
         chunks: list[tuple[int, ...]] = []
         current: list[int] = []
+        rows = 0
         for index in order:
             capacity = max(1, self._mixed_capacity(bridges[index].atom_count, dtype))
-            if len(current) >= capacity:
+            quotient = self._field_quotient(bridges[index])
+            cost = 1 if quotient is None else quotient.order
+            if current and rows + cost > capacity:
                 chunks.append(tuple(current))
                 current = []
+                rows = 0
             current.append(index)
+            rows += cost
         if current:
             chunks.append(tuple(current))
         return tuple(chunks)
@@ -2004,6 +2626,16 @@ class LearnedCrystalGenerator:
             raise DomainError(
                 "one geometry candidate exceeds the configured dense pair/workspace budget"
             )
+        quotients = tuple(self._field_quotient(layout) for layout in layouts)
+        if any(quotient is not None for quotient in quotients):
+            rows = sum(quotient.order for quotient in quotients if quotient is not None)
+            if len(covers) == 1 and rows > capacity:
+                raise DomainError(
+                    "one geometry candidate's Reynolds rows exceed the dense pair/workspace "
+                    "budget"
+                )
+            if rows > capacity:
+                raise InvariantViolation("mixed geometry chunk exceeds its planned capacity")
         if len(covers) > capacity:
             raise InvariantViolation("mixed geometry chunk exceeds its planned capacity")
         plan = PaddedCoverPlan(bridges, dtype=dtype, device=device)
@@ -2068,11 +2700,21 @@ class LearnedCrystalGenerator:
                 lattice_commutant_basis=commutant,
             )
 
+        if quotients[0] is not None:
+            # reynolds-v1: every member's Gamma_lin rows in one padded field call.
+            velocity = self._reynolds_padded_field(  # type: ignore[assignment]
+                field,
+                bridges,
+                tuple(quotient for quotient in quotients if quotient is not None),
+                width=plan.intrinsic_width,
+                composition_context=composition_context,
+            )
+
         final = integrate_with_endpoint_estimate(
-            velocity,
+            self._sampling_field(velocity),
             FlowState(z_initial, eta_initial),
             plan.period_basis,
-            num_steps=self.model.scientific_config.numerics.ode_steps,
+            num_steps=self._ode_steps(),
             terminal_time=self.model.scientific_config.numerics.ode_terminal_time,
         )
         z_values = final.z.detach().cpu().numpy()
@@ -2161,10 +2803,13 @@ class LearnedCrystalGenerator:
         self,
         request: GenerationRequest[Composition],
         device: torch.device,
+        *,
+        cover_samples: tuple[NeuralCoverSample, ...] | None = None,
     ) -> tuple[LearnedGenerationTrace, ...]:
         root = np.random.SeedSequence(request.seed)
         traces: list[LearnedGenerationTrace | None] = [None] * request.samples
         groups: dict[tuple[object, ...], list[_PreparedLearnedAttempt]] = {}
+        classes: dict[tuple[object, ...], NeuralCoverSample] = {}
         for index, child in enumerate(root.spawn(request.samples)):
             seeds = child.generate_state(4, dtype=np.uint64)
             reported_seed = int(seeds[0])
@@ -2182,12 +2827,24 @@ class LearnedCrystalGenerator:
                     error=f"{type(exc).__name__}: {exc}",
                 )
                 continue
-            cover_sample = self._cover_sampler.sample(
-                composition,
-                generator=self._torch_generator(int(seeds[2]), device),
-                device=device,
-                primitive_atom_count=request.primitive_atom_count,
+            cover_sample = (
+                self._cover_sampler.sample(
+                    composition,
+                    generator=self._torch_generator(int(seeds[2]), device),
+                    device=device,
+                    primitive_atom_count=request.primitive_atom_count,
+                )
+                if cover_samples is None
+                else cover_samples[index]
             )
+            if self._cover_label_policy == CLASS_CANONICAL_V1:
+                cover_sample = self._class_canonical_sample(
+                    composition,
+                    cover_sample,
+                    primitive_atom_count=request.primitive_atom_count,
+                    device=device,
+                    classes=classes,
+                )
             signature = _layout_batch_signature(self.model.layout(cover_sample.cover))
             groups.setdefault(signature, []).append(
                 _PreparedLearnedAttempt(
@@ -2291,6 +2948,7 @@ class LearnedCrystalGenerator:
         block_weights: tuple[float, float] = (1.0, 1.0),
         basis_augmentation: str = "none",
         basis_augmentation_probability: float = 0.5,
+        cfm_target: str = "sampled-v1",
     ) -> GeometryCFMResult:
         """One canonically labelled, fixed-cover geometry CFM objective.
 
@@ -2299,12 +2957,16 @@ class LearnedCrystalGenerator:
         method does not claim to marginalize all overlapping cover preimages.
         ``intrinsic_kernel`` selects the torus dequantization kernel
         (:class:`~crystalatlas.training_objectives.CFMDequantization`).
+        ``cfm_target="rao-blackwell-v1"`` regresses on ``E[U | X, m]``
+        (:mod:`crystalatlas.cfm_targets`) with the same draws.
         """
 
         from .geometry import ContinuousCover
 
         _require_intrinsic_kernel(intrinsic_kernel)
         _require_basis_augmentation(basis_augmentation, basis_augmentation_probability)
+        _require_cfm_target(cfm_target)
+        rao_blackwell = cfm_target == "rao-blackwell-v1"
         self._require_valid_target(scaffold, target_metric)
         cover = ContinuousCover.from_exact_scaffold(scaffold)
         layout = self.model.layout(cover)
@@ -2342,7 +3004,8 @@ class LearnedCrystalGenerator:
                 device=device,
                 generator=generator,
             )
-            endpoint = sample_dequantized_endpoint(
+            endpoint, eta_noise = _draw_endpoint(
+                rao_blackwell and intrinsic_kernel == "cartesian-v2",
                 z_data,
                 eta_data,
                 period,
@@ -2361,45 +3024,77 @@ class LearnedCrystalGenerator:
                 torus_action=residual_action,
                 torus_translation=residual_shift,
             )
+            conditional = (
+                rao_blackwell_target(
+                    time=time.to(dtype=dtype, device=device),
+                    state_z=path.state.z,
+                    base=base,
+                    endpoint=endpoint,
+                    record_z=z_data,
+                    record_eta=eta_data,
+                    period_basis=period,
+                    sigma_z=sigma_z,
+                    sigma_eta=sigma_eta,
+                    torus_action=residual_action,
+                    eta_noise=eta_noise,
+                    eta_noise_transform=transform,
+                )
+                if rao_blackwell
+                else None
+            )
             expanded = bridge(path.state.z, path.state.eta)
         composition = cover.composition
-        context = self.model.geometry_field.encode_composition(
-            torch.as_tensor(composition.support, dtype=torch.long, device=device),
-            torch.as_tensor(composition.coefficients, dtype=dtype, device=device),
-        )
-        output = self.model.geometry_field(
-            time.to(dtype=dtype, device=device),
-            path.state.z,
-            path.state.eta,
-            context,
-            atomic_numbers=expanded.atomic_numbers,
-            atom_features=expanded.atom_features,
-            fractional_coordinates=expanded.fractional_coordinates,
-            lattice=expanded.lattice,
-            bounded_lattice_coordinates=expanded.bounded_lattice_coordinates,
-            jacobian_cartesian=expanded.jacobian_cartesian,
-            geometry_is_certified=True,
-            lattice_commutant_basis=expanded.lattice_commutant_basis,
-        )
+        quotient = self._field_quotient(layout)
+        if quotient is None:
+            context = self.model.geometry_field.encode_composition(
+                torch.as_tensor(composition.support, dtype=torch.long, device=device),
+                torch.as_tensor(composition.coefficients, dtype=dtype, device=device),
+            )
+            output = self.model.geometry_field(
+                time.to(dtype=dtype, device=device),
+                path.state.z,
+                path.state.eta,
+                context,
+                atomic_numbers=expanded.atomic_numbers,
+                atom_features=expanded.atom_features,
+                fractional_coordinates=expanded.fractional_coordinates,
+                lattice=expanded.lattice,
+                bounded_lattice_coordinates=expanded.bounded_lattice_coordinates,
+                jacobian_cartesian=expanded.jacobian_cartesian,
+                geometry_is_certified=True,
+                lattice_commutant_basis=expanded.lattice_commutant_basis,
+            )
+        else:
+            # reynolds-v1: the averaged field at this state, as one packed member.
+            averaged = self._reynolds_packed_field(
+                self.model.geometry_field,
+                (bridge,),
+                quotient,
+                torch.as_tensor(composition.support, dtype=torch.long, device=device)[None],
+                torch.as_tensor(composition.coefficients, dtype=dtype, device=device)[None],
+            )(time.to(dtype=dtype, device=device), path.state.z[None], path.state.eta[None])
+            output = ReynoldsFieldOutput(
+                averaged.lattice_velocity[0],
+                averaged.intrinsic_velocity[0],
+                averaged.coordinate_metric[0],
+            )
         with torch.autocast(device_type=device.type, enabled=False):
             prediction = FlowVelocity(
                 output.lattice_velocity.to(dtype=dtype),
                 output.intrinsic_velocity.to(dtype=dtype),
             )
             lattice_metric = bridge.lattice_pullback_metric(path.state.z).detach()
-            loss = conditional_flow_matching_loss(
+            loss, sampled_loss = _cfm_losses(
                 prediction,
                 path.target_velocity,
+                conditional,
                 current_lattice_metric=lattice_metric,
                 current_coordinate_metric=output.coordinate_metric.to(dtype=dtype),
                 atom_count=bridge.atom_count,
-                return_terms=True,
                 lattice_weight=block_weights[0],
                 coordinate_weight=block_weights[1],
             )
-        if not isinstance(loss, CFMLossTerms):  # pragma: no cover - static contract
-            raise AssertionError("CFM loss did not return its requested terms")
-        return GeometryCFMResult(loss, path, prediction)
+        return GeometryCFMResult(loss, path, prediction, conditional, sampled_loss)
 
     def geometry_cfm_objective_batch(
         self,
@@ -2417,6 +3112,7 @@ class LearnedCrystalGenerator:
         basis_augmentation_probability: float = 0.5,
         coupling: str = "independent",
         coupling_candidates: int = 8,
+        cfm_target: str = "sampled-v1",
     ) -> GeometryCFMBatchResult:
         """Evaluate a homogeneous geometry batch with one Transformer call.
 
@@ -2425,6 +3121,8 @@ class LearnedCrystalGenerator:
         share the same crystallographic topology and tangent-space dimensions.
         Each sample therefore receives its own exact expansion bridge and
         composition condition; only the dense tensor shapes are shared.
+        ``cfm_target`` is as in :meth:`geometry_cfm_objective` (independent
+        coupling only).
         """
 
         if not scaffolds or len(scaffolds) != len(target_metrics):
@@ -2432,6 +3130,8 @@ class LearnedCrystalGenerator:
         _require_intrinsic_kernel(intrinsic_kernel)
         _require_basis_augmentation(basis_augmentation, basis_augmentation_probability)
         _require_coupling(coupling, coupling_candidates)
+        _require_cfm_target(cfm_target, coupling)
+        rao_blackwell = cfm_target == "rao-blackwell-v1"
         covers = []
         for scaffold, metric in zip(scaffolds, target_metrics, strict=True):
             self._require_valid_target(scaffold, metric)
@@ -2513,7 +3213,8 @@ class LearnedCrystalGenerator:
                 device=device,
                 generator=generator,
             )
-            endpoint = sample_dequantized_endpoint(
+            endpoint, eta_noise = _draw_endpoint(
+                rao_blackwell and intrinsic_kernel == "cartesian-v2",
                 z_data,
                 eta_data,
                 period,
@@ -2550,6 +3251,24 @@ class LearnedCrystalGenerator:
                 period,
                 torus_action=torus_action,
                 torus_translation=torus_translation,
+            )
+            conditional = (
+                rao_blackwell_target(
+                    time=time_value,
+                    state_z=path.state.z,
+                    base=base,
+                    endpoint=endpoint,
+                    record_z=z_data,
+                    record_eta=eta_data,
+                    period_basis=period,
+                    sigma_z=sigma_z,
+                    sigma_eta=sigma_eta,
+                    torus_action=torus_action,
+                    eta_noise=eta_noise,
+                    eta_noise_transform=transform,
+                )
+                if rao_blackwell
+                else None
             )
             if all(bridge is bridges[0] for bridge in bridges):
                 # One cover: one batched expansion, equal to per-record up to rounding.
@@ -2589,39 +3308,46 @@ class LearnedCrystalGenerator:
             ]
         )
         field = self.model.geometry_field if geometry_field is None else geometry_field
-        output = field(
-            time_value,
-            path.state.z,
-            path.state.eta,
-            None,
-            atomic_numbers=expanded.atomic_numbers,
-            atom_features=expanded.atom_features,
-            fractional_coordinates=expanded.fractional_coordinates,
-            lattice=expanded.lattice,
-            bounded_lattice_coordinates=expanded.bounded_lattice_coordinates,
-            jacobian_cartesian=expanded.jacobian_cartesian,
-            composition_atomic_numbers=composition_numbers,
-            composition_counts=composition_counts,
-            lattice_commutant_basis=expanded.lattice_commutant_basis,
-        )
+        quotient = self._shared_field_quotient(bridges)
+        if quotient is None:
+            output = field(
+                time_value,
+                path.state.z,
+                path.state.eta,
+                None,
+                atomic_numbers=expanded.atomic_numbers,
+                atom_features=expanded.atom_features,
+                fractional_coordinates=expanded.fractional_coordinates,
+                lattice=expanded.lattice,
+                bounded_lattice_coordinates=expanded.bounded_lattice_coordinates,
+                jacobian_cartesian=expanded.jacobian_cartesian,
+                composition_atomic_numbers=composition_numbers,
+                composition_counts=composition_counts,
+                lattice_commutant_basis=expanded.lattice_commutant_basis,
+            )
+        else:
+            # reynolds-v1: the averaged field, one call of B |Gamma_lin| rows.
+            output = self._reynolds_packed_field(
+                field, bridges, quotient, composition_numbers, composition_counts
+            )(time_value, path.state.z, path.state.eta)
         with torch.autocast(device_type=device.type, enabled=False):
             prediction = FlowVelocity(
                 output.lattice_velocity.to(dtype=dtype),
                 output.intrinsic_velocity.to(dtype=dtype),
             )
-            loss = conditional_flow_matching_loss(
+            loss, sampled_loss = _cfm_losses(
                 prediction,
                 path.target_velocity,
+                conditional,
                 current_lattice_metric=lattice_metric,
                 current_coordinate_metric=output.coordinate_metric.to(dtype=dtype),
                 atom_count=bridges[0].atom_count,
-                return_terms=True,
                 lattice_weight=block_weights[0],
                 coordinate_weight=block_weights[1],
             )
-        if not isinstance(loss, CFMLossTerms):  # pragma: no cover - static contract
-            raise AssertionError("packed CFM loss did not return its requested terms")
-        return GeometryCFMBatchResult(loss, path, prediction, coupling_stats)
+        return GeometryCFMBatchResult(
+            loss, path, prediction, coupling_stats, conditional, sampled_loss
+        )
 
 
     def geometry_cfm_objective_padded(
@@ -2638,6 +3364,8 @@ class LearnedCrystalGenerator:
         block_weights: tuple[float, float] = (1.0, 1.0),
         basis_augmentation: str = "none",
         basis_augmentation_probability: float = 0.5,
+        cfm_target: str = "sampled-v1",
+        path_batching: str = "per-record-v1",
     ) -> GeometryCFMPaddedResult:
         """Geometry CFM for crystals of different topologies in one dense call.
 
@@ -2647,6 +3375,12 @@ class LearnedCrystalGenerator:
         shared, through :meth:`IntrinsicGeometryField.forward_padded`.  Padded
         velocity slots are exactly zero, and the padded metrics are the identity,
         so padding contributes nothing to any per-sample loss (review M5).
+        ``cfm_target`` is as in :meth:`geometry_cfm_objective`.
+
+        ``path_batching="batched-v1"`` (opt-in) builds every crystal's path in one
+        padded computation (:func:`~crystalatlas.flow.conditional_flow_paths_padded`)
+        after the per-crystal draws, which keep their order, so the draws are the same;
+        the default builds them one crystal at a time.  The two agree to rounding.
         """
 
         from .geometry import ContinuousCover
@@ -2655,12 +3389,43 @@ class LearnedCrystalGenerator:
             raise ValueError("scaffolds and target_metrics must be equal nonempty tuples")
         _require_intrinsic_kernel(intrinsic_kernel)
         _require_basis_augmentation(basis_augmentation, basis_augmentation_probability)
+        _require_cfm_target(cfm_target)
+        if path_batching not in GEOMETRY_PATH_BATCHINGS:
+            raise DomainError(f"path_batching must be one of {GEOMETRY_PATH_BATCHINGS}")
+        batched_paths = path_batching != "per-record-v1"
+        # batched-v2: action digits from the CPU stream (the global one, checkpointed by
+        # the trainer, when no generator is given); a device generator keeps the
+        # per-record draws, whose law is the same.
+        table_actions = path_batching == "batched-v2" and (
+            generator is None or generator.device.type == "cpu"
+        )
+        deferred_actions = path_batching in ("batched-v3", "batched-v4")
+        padded_plan = path_batching == "batched-v4"
+        pending_actions: list[list[Tensor]] = []
+        action_rows: list[tuple[np.ndarray, np.ndarray | None]] = []
+        draws: list[tuple[Any, ...]] = []
+        rao_blackwell = cfm_target == "rao-blackwell-v1"
         batch = len(scaffolds)
         device, dtype = self._device_dtype()
         times = torch.as_tensor(time, dtype=dtype, device=device)
         if times.shape != (batch,):
             raise ValueError("padded geometry CFM needs one time per crystal")
+        if batched_paths:
+            # Every basis is checked once, row-wise (two host reads), before the draws,
+            # which then skip their own checks; no random number is drawn here.
+            bases = []
+            for scaffold, metric in zip(scaffolds, target_metrics, strict=True):
+                self._require_valid_target(scaffold, metric)
+                layout = self.model.layout(ContinuousCover.from_exact_scaffold(scaffold))
+                bases.append(self._bridge(layout, device, dtype).period_basis)
+            width = max(int(basis.shape[-1]) for basis in bases)
+            rows = torch.eye(width, dtype=dtype, device=device).repeat(len(bases), 1, 1)
+            for row, basis in enumerate(bases):
+                size = int(basis.shape[-1])
+                rows[row, :size, :size] = basis.to(dtype=dtype, device=device)
+            validate_period_basis_rows(rows, len(bases), width)
         covers, layouts, paths, bridges = [], [], [], []
+        conditionals: list[FlowVelocity] = []
         for index, (scaffold, metric) in enumerate(zip(scaffolds, target_metrics, strict=True)):
             self._require_valid_target(scaffold, metric)
             cover = ContinuousCover.from_exact_scaffold(scaffold)
@@ -2680,9 +3445,23 @@ class LearnedCrystalGenerator:
                 dtype=dtype,
             )
             period = bridge.period_basis.to(dtype=dtype, device=device)
-            action, shift = self._sample_residual_torus_action(
-                layout, generator=generator, device=device, dtype=dtype
-            )
+            if table_actions:
+                table = self._residual_action_table(layout)
+                digits = tuple(
+                    int(torch.randint(modulus, (), generator=generator))
+                    for modulus in table.moduli
+                )
+                action_rows.append(table.action(digits))
+                action, shift = None, None  # one transfer for the batch, after the loop
+            elif deferred_actions:
+                pending_actions.append(
+                    self._issue_residual_draws(layout, generator=generator, device=device)
+                )
+                action, shift = None, None  # read once for the batch, after the loop
+            else:
+                action, shift = self._sample_residual_torus_action(
+                    layout, generator=generator, device=device, dtype=dtype
+                )
             with torch.autocast(device_type=device.type, enabled=False):
                 base = sample_product_base(
                     layout.lattice_dimension,
@@ -2690,8 +3469,10 @@ class LearnedCrystalGenerator:
                     dtype=dtype,
                     device=device,
                     generator=generator,
+                    **({"period_basis_validated": True} if batched_paths else {}),
                 )
-                endpoint = sample_dequantized_endpoint(
+                endpoint, eta_noise = _draw_endpoint(
+                    rao_blackwell and intrinsic_kernel == "cartesian-v2",
                     z_data,
                     eta_data,
                     period,
@@ -2699,110 +3480,282 @@ class LearnedCrystalGenerator:
                     sigma_eta=sigma_eta,
                     generator=generator,
                     eta_noise_transform=transform,
+                    **({"period_basis_validated": True} if batched_paths else {}),
                 )
-                path = conditional_flow_path(
-                    base.z,
-                    base.eta,
-                    endpoint.z,
-                    endpoint.eta,
-                    times[index],
-                    period,
-                    torus_action=action,
-                    torus_translation=shift,
-                )
+                if batched_paths:
+                    draws.append(
+                        (base, endpoint, eta_noise, z_data, eta_data, transform, period,
+                         action, shift)
+                    )
+                else:
+                    path = conditional_flow_path(
+                        base.z,
+                        base.eta,
+                        endpoint.z,
+                        endpoint.eta,
+                        times[index],
+                        period,
+                        torus_action=action,
+                        torus_translation=shift,
+                    )
+                    if rao_blackwell:
+                        conditionals.append(
+                            rao_blackwell_target(
+                                time=times[index],
+                                state_z=path.state.z,
+                                base=base,
+                                endpoint=endpoint,
+                                record_z=z_data,
+                                record_eta=eta_data,
+                                period_basis=period,
+                                sigma_z=sigma_z,
+                                sigma_eta=sigma_eta,
+                                torus_action=action,
+                                eta_noise=eta_noise,
+                                eta_noise_transform=transform,
+                            )
+                        )
             covers.append(cover)
             layouts.append(layout)
-            paths.append(path)
+            if not batched_paths:
+                paths.append(path)
             bridges.append(bridge)
+        if table_actions:
+            widths = [int(matrix.shape[0]) for matrix, _ in action_rows]
+            width = max(widths)
+            matrices = np.tile(np.eye(width), (len(action_rows), 1, 1))
+            shifts = np.zeros((len(action_rows), width))
+            for row, (matrix, offset) in enumerate(action_rows):
+                size = widths[row]
+                matrices[row, :size, :size] = matrix
+                if offset is not None:
+                    shifts[row, :size] = offset
+            matrix_rows = torch.as_tensor(matrices, dtype=dtype, device=device)
+            shift_rows = torch.as_tensor(shifts, dtype=dtype, device=device)
+            draws = [
+                (*item[:7], matrix_rows[row, : widths[row], : widths[row]],
+                 None if action_rows[row][1] is None else shift_rows[row, : widths[row]])
+                for row, item in enumerate(draws)
+            ]
+        if deferred_actions:
+            resolved = self._resolve_residual_draws(
+                layouts, pending_actions, device=device, dtype=dtype
+            )
+            draws = [
+                (*item[:7], action, shift)
+                for item, (action, shift) in zip(draws, resolved, strict=True)
+            ]
+        if batched_paths:
+            with torch.autocast(device_type=device.type, enabled=False):
+                paths = conditional_flow_paths_padded(
+                    [item[0].z for item in draws],
+                    [item[0].eta for item in draws],
+                    [item[1].z for item in draws],
+                    [item[1].eta for item in draws],
+                    times,
+                    [item[6] for item in draws],
+                    torus_actions=[item[7] for item in draws],
+                    torus_translations=[item[8] for item in draws],
+                )
+                if rao_blackwell:
+                    for index, item in enumerate(draws):
+                        conditionals.append(
+                            rao_blackwell_target(
+                                time=times[index],
+                                state_z=paths[index].state.z,
+                                base=item[0],
+                                endpoint=item[1],
+                                record_z=item[3],
+                                record_eta=item[4],
+                                period_basis=item[6],
+                                sigma_z=sigma_z,
+                                sigma_eta=sigma_eta,
+                                torus_action=item[7],
+                                eta_noise=item[2],
+                                eta_noise_transform=item[5],
+                            )
+                        )
 
-        # One batched expansion for every cover in the batch (review 2026-10-29,
-        # H2) instead of a per-record loop over orbits and coset operations.
-        with torch.autocast(device_type=device.type, enabled=False):
-            expanded = expand_padded(
-                bridges, [path.state.z for path in paths], [path.state.eta for path in paths]
-            )
-            lattice_metrics = lattice_pullback_metrics(
-                bridges, [path.state.z for path in paths]
-            )
         lattice_dims = [layout.lattice_dimension for layout in layouts]
         intrinsic_dims = [layout.intrinsic_dimension for layout in layouts]
         atom_counts = [bridge.atom_count for bridge in bridges]
         species = [len(cover.composition.support) for cover in covers]
         width_z, width_eta = max(lattice_dims), max(intrinsic_dims)
         width_species = max(species)
-        if expanded.jacobian_cartesian.shape[-1] != width_eta or (
-            expanded.atom_mask.sum(dim=1).tolist() != atom_counts
-        ):
-            raise InvariantViolation("padded expansion disagrees with the layouts")
 
         def zeros(*shape: int, kind: torch.dtype = dtype) -> Tensor:
             return torch.zeros(shape, dtype=kind, device=device)
 
-        z = zeros(batch, width_z)
-        eta = zeros(batch, width_eta)
-        bounded = zeros(batch, width_z)
-        commutant = zeros(batch, 6, width_z)
-        composition_numbers = zeros(batch, width_species, kind=torch.long)
-        composition_counts = zeros(batch, width_species)
-        target_z = zeros(batch, width_z)
-        target_eta = zeros(batch, width_eta)
-        lattice_metric = torch.eye(width_z, dtype=dtype, device=device).repeat(batch, 1, 1)
-        for b in range(batch):
-            d, e, k = lattice_dims[b], intrinsic_dims[b], species[b]
-            z[b, :d] = paths[b].state.z
-            eta[b, :e] = paths[b].state.eta
-            target_z[b, :d] = paths[b].target_velocity.z
-            target_eta[b, :e] = paths[b].target_velocity.eta
-            bounded[b, :d] = expanded.bounded_lattice_coordinates[b]
-            commutant[b, :, :d] = expanded.lattice_commutant_basis[b].to(dtype=dtype)
-            composition_numbers[b, :k] = torch.as_tensor(
-                covers[b].composition.support, dtype=torch.long, device=device
+        if padded_plan:
+            # batched-v4: one padded plan for the whole batch; the chart metrics, the
+            # torus canonicalization and the pullback metrics are each one batched call
+            # (per chart), and the per-record rows are stacked instead of copied one by one.
+            z = _pad_rows([path.state.z for path in paths], width_z)
+            eta = _pad_rows([path.state.eta for path in paths], width_eta)
+            target_z = _pad_rows([path.target_velocity.z for path in paths], width_z)
+            target_eta = _pad_rows([path.target_velocity.eta for path in paths], width_eta)
+            conditional_z = (
+                _pad_rows([item.z for item in conditionals], width_z) if rao_blackwell else None
             )
-            composition_counts[b, :k] = torch.as_tensor(
-                covers[b].composition.coefficients, dtype=dtype, device=device
+            conditional_eta = (
+                _pad_rows([item.eta for item in conditionals], width_eta)
+                if rao_blackwell
+                else None
             )
-            lattice_metric[b, :d, :d] = lattice_metrics[b]
+            with torch.autocast(device_type=device.type, enabled=False):
+                plan = PaddedCoverPlan(
+                    bridges, dtype=dtype, device=device, chart_rows="per-row-v1"
+                )
+                expansion = plan.expand(z, eta)
+                if plan.closed_form_pullback:
+                    lattice_metric = plan.lattice_pullback_metric(z)
+                else:
+                    lattice_metric = torch.eye(width_z, dtype=dtype, device=device).repeat(
+                        batch, 1, 1
+                    )
+                    for b, metric_b in enumerate(
+                        lattice_pullback_metrics_by_chart(
+                            bridges, [path.state.z for path in paths]
+                        )
+                    ):
+                        lattice_metric[b, : lattice_dims[b], : lattice_dims[b]] = metric_b
+            if expansion.jacobian_cartesian.shape[-1] != width_eta or (
+                plan.atom_counts != tuple(atom_counts)
+            ):
+                raise InvariantViolation("padded expansion disagrees with the layouts")
+            bounded = expansion.bounded_lattice_coordinates
+            commutant = plan.lattice_commutant_basis
+            composition_numbers = torch.tensor(
+                [
+                    list(cover.composition.support)
+                    + [0] * (width_species - len(cover.composition.support))
+                    for cover in covers
+                ],
+                dtype=torch.long,
+                device=device,
+            )
+            composition_counts = torch.tensor(
+                [list(cover.composition.coefficients)
+                 + [0] * (width_species - len(cover.composition.coefficients))
+                 for cover in covers],
+                dtype=dtype,
+                device=device,
+            )
+            atomic_numbers = plan.atomic_numbers
+            atom_mask = plan.atom_mask
+            atom_features = plan.atom_features
+            fractional_coordinates = expansion.fractional_coordinates
+            expansion_lattice = expansion.lattice
+            jacobian_cartesian = expansion.jacobian_cartesian
+        else:
+            # One batched expansion for every cover in the batch (review 2026-10-29,
+            # H2) instead of a per-record loop over orbits and coset operations.
+            with torch.autocast(device_type=device.type, enabled=False):
+                expanded = expand_padded(
+                    bridges,
+                    [path.state.z for path in paths],
+                    [path.state.eta for path in paths],
+                )
+                lattice_metrics = (
+                    lattice_pullback_metrics_by_chart
+                    if batched_paths
+                    else lattice_pullback_metrics
+                )(bridges, [path.state.z for path in paths])
+            if expanded.jacobian_cartesian.shape[-1] != width_eta or (
+                expanded.atom_mask.sum(dim=1).tolist() != atom_counts
+            ):
+                raise InvariantViolation("padded expansion disagrees with the layouts")
+            z = zeros(batch, width_z)
+            eta = zeros(batch, width_eta)
+            bounded = zeros(batch, width_z)
+            commutant = zeros(batch, 6, width_z)
+            composition_numbers = zeros(batch, width_species, kind=torch.long)
+            composition_counts = zeros(batch, width_species)
+            target_z = zeros(batch, width_z)
+            target_eta = zeros(batch, width_eta)
+            conditional_z = zeros(batch, width_z) if rao_blackwell else None
+            conditional_eta = zeros(batch, width_eta) if rao_blackwell else None
+            lattice_metric = torch.eye(width_z, dtype=dtype, device=device).repeat(batch, 1, 1)
+            for b in range(batch):
+                d, e, k = lattice_dims[b], intrinsic_dims[b], species[b]
+                z[b, :d] = paths[b].state.z
+                eta[b, :e] = paths[b].state.eta
+                target_z[b, :d] = paths[b].target_velocity.z
+                target_eta[b, :e] = paths[b].target_velocity.eta
+                if conditional_z is not None and conditional_eta is not None:
+                    conditional_z[b, :d] = conditionals[b].z
+                    conditional_eta[b, :e] = conditionals[b].eta
+                bounded[b, :d] = expanded.bounded_lattice_coordinates[b]
+                commutant[b, :, :d] = expanded.lattice_commutant_basis[b].to(dtype=dtype)
+                composition_numbers[b, :k] = torch.as_tensor(
+                    covers[b].composition.support, dtype=torch.long, device=device
+                )
+                composition_counts[b, :k] = torch.as_tensor(
+                    covers[b].composition.coefficients, dtype=dtype, device=device
+                )
+                lattice_metric[b, :d, :d] = lattice_metrics[b]
+            atomic_numbers = expanded.atomic_numbers
+            atom_mask = expanded.atom_mask
+            atom_features = expanded.atom_features
+            fractional_coordinates = expanded.fractional_coordinates
+            expansion_lattice = expanded.lattice
+            jacobian_cartesian = expanded.jacobian_cartesian
         lattice_dimensions = torch.tensor(lattice_dims, device=device)
         intrinsic_dimensions = torch.tensor(intrinsic_dims, device=device)
         field = self.model.geometry_field if geometry_field is None else geometry_field
-        output = field.forward_padded(
-            times,
-            z,
-            eta,
-            None,
-            atomic_numbers=expanded.atomic_numbers,
-            atom_mask=expanded.atom_mask,
-            atom_features=expanded.atom_features,
-            fractional_coordinates=expanded.fractional_coordinates,
-            lattice=expanded.lattice,
-            bounded_lattice_coordinates=bounded,
-            jacobian_cartesian=expanded.jacobian_cartesian,
-            lattice_dimensions=lattice_dimensions,
-            intrinsic_dimensions=intrinsic_dimensions,
-            composition_atomic_numbers=composition_numbers,
-            composition_counts=composition_counts,
-            lattice_commutant_basis=(
-                commutant if field.config.lattice_head == "commutant-v2" else None
-            ),
-        )
+        quotients = tuple(self._field_quotient(layout) for layout in layouts)
+        if quotients[0] is None:
+            output = field.forward_padded(
+                times,
+                z,
+                eta,
+                None,
+                atomic_numbers=atomic_numbers,
+                atom_mask=atom_mask,
+                atom_features=atom_features,
+                fractional_coordinates=fractional_coordinates,
+                lattice=expansion_lattice,
+                bounded_lattice_coordinates=bounded,
+                jacobian_cartesian=jacobian_cartesian,
+                lattice_dimensions=lattice_dimensions,
+                intrinsic_dimensions=intrinsic_dimensions,
+                composition_atomic_numbers=composition_numbers,
+                composition_counts=composition_counts,
+                lattice_commutant_basis=(
+                    commutant if field.config.lattice_head == "commutant-v2" else None
+                ),
+            )
+        else:
+            # reynolds-v1: every crystal's Gamma_lin rows in one padded field call.
+            output = self._reynolds_padded_field(
+                field,
+                bridges,
+                tuple(quotient for quotient in quotients if quotient is not None),
+                width=width_eta,
+                composition_numbers=composition_numbers,
+                composition_counts=composition_counts,
+            )(times, z, eta)
         with torch.autocast(device_type=device.type, enabled=False):
             prediction = FlowVelocity(
                 output.lattice_velocity.to(dtype=dtype),
                 output.intrinsic_velocity.to(dtype=dtype),
             )
             counts = torch.tensor(atom_counts, dtype=dtype, device=device)
-            loss = conditional_flow_matching_loss(
+            conditional = (
+                None
+                if conditional_z is None or conditional_eta is None
+                else FlowVelocity(conditional_z, conditional_eta)
+            )
+            loss, sampled_loss = _cfm_losses(
                 prediction,
                 FlowVelocity(target_z, target_eta),
+                conditional,
                 current_lattice_metric=lattice_metric,
                 current_coordinate_metric=output.coordinate_metric.to(dtype=dtype),
                 atom_count=counts,
-                return_terms=True,
                 lattice_weight=block_weights[0],
                 coordinate_weight=block_weights[1],
             )
-        if not isinstance(loss, CFMLossTerms):  # pragma: no cover - static contract
-            raise AssertionError("padded CFM loss did not return its requested terms")
         return GeometryCFMPaddedResult(
             loss=loss,
             paths=tuple(paths),
@@ -2810,6 +3763,8 @@ class LearnedCrystalGenerator:
             lattice_dimensions=lattice_dimensions,
             intrinsic_dimensions=intrinsic_dimensions,
             atom_counts=counts,
+            conditional_target=conditional,
+            sampled_loss=sampled_loss,
         )
 
 

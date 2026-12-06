@@ -34,12 +34,13 @@ import json
 import os
 import re
 import tempfile
-from dataclasses import dataclass
+from collections.abc import Iterable
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 from enum import Enum
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Final
 from urllib.parse import urlsplit
 
 from .errors import DomainError
@@ -303,6 +304,7 @@ class RecordScopePolicy(str, Enum):  # noqa: UP042 - Python-3.10 ML smoke compat
     OQMD_GENERATED_CC_BY = "oqmd-generated-prototype-cc-by-v1"
     MP_CORE_CC_BY = "materials-project-core-cc-by-v2"
     CDVAE_MP20_HISTORICAL = "cdvae-mp20-historical-f857f598-v1"
+    CDVAE_MP20_FULL = "cdvae-mp20-full-f857f598-v1"
 
 
 class ArtifactRole(str, Enum):  # noqa: UP042 - Python-3.10 ML smoke compatibility
@@ -321,7 +323,35 @@ class ArtifactRole(str, Enum):  # noqa: UP042 - Python-3.10 ML smoke compatibili
     AUXILIARY = "auxiliary"
 
 
+_CDVAE_MP20_REVISION: Final = "f857f598d6f6cca5dc1ea0582d228f12dcc2c2ea"
+CDVAE_MP20_PARTITIONS: Final = ("train", "val", "test")
+# The published partitions of the frozen CDVAE MP-20 benchmark in file order: the
+# container's SHA-256 and row count.  These are the byte pins of
+# ``scripts/prepare_mp20_pilot.py`` (FROZEN_FILES, SPLIT_COUNTS); a test requires
+# the two tables to agree.  The full-corpus policy binds every row to them.
+_CDVAE_MP20_FULL_CONTAINERS: dict[str, tuple[str, int]] = {
+    "train": ("133bab58dba02d316f9f91174839f17802dce648be4e8659d1a42b32b97fa01d", 27136),
+    "val": ("7b5f4085464b3eac9fd2123acee97ec372214004ce7e983b535b33395abc3e29", 9047),
+    "test": ("dd605c7543cf95a13e150aed630d0915e74edc8dea17e85301ee6fbfeb7f500a", 9046),
+}
+# CDVAE names its validation partition "val"; the split layer says "validation".
+_CDVAE_MP20_SPLIT_PARTITIONS: Final = {"train": "train", "val": "validation", "test": "test"}
+
 _SCOPE_REQUIREMENTS: dict[RecordScopePolicy, dict[str, str]] = {
+    # Claims shared by every row of the full corpus.  Each row adds exactly two:
+    # its published partition and that partition's container digest.
+    RecordScopePolicy.CDVAE_MP20_FULL: {
+        "benchmark": "cdvae-mp20",
+        "source_revision": _CDVAE_MP20_REVISION,
+        "scope_assertion_basis": "reviewed-historical-provenance",
+        "reviewed_lineage": "icsd-initialized-mp-dft-relaxed",
+        "reviewed_upstream_license": "CC-BY-4.0",
+        "record_license_metadata": "not-provided",
+        "upstream_database_version": "unknown",
+        "provider_signed": "false",
+        "review_artifact_sha256":
+            "db9a1cc15d6dcc47d98ef6b83b48ae9ec1b3b4bd30973c645f063937adc586ed",
+    },
     RecordScopePolicy.CDVAE_MP20_HISTORICAL: {
         "benchmark": "cdvae-mp20",
         "source_revision": "f857f598d6f6cca5dc1ea0582d228f12dcc2c2ea",
@@ -472,6 +502,10 @@ class SourceRecordScopeEvidence:
             )
         observed = dict(self.claims)
         required = _SCOPE_REQUIREMENTS[self.policy]
+        if self.policy is RecordScopePolicy.CDVAE_MP20_FULL:
+            required = _full_mp20_claims(observed.get("source_partition"))
+            if set(observed) != set(required):
+                raise DomainError("full MP20 scope requires exactly the reviewed claim set")
         if self.policy is RecordScopePolicy.CDVAE_MP20_HISTORICAL and set(observed) != set(
             required
         ):
@@ -1692,6 +1726,131 @@ def historical_cdvae_mp20_source(
     )
 
 
+def _full_mp20_claims(partition: object) -> dict[str, str]:
+    """The exact claim set of one full-corpus row published in ``partition``."""
+    if not isinstance(partition, str) or partition not in _CDVAE_MP20_FULL_CONTAINERS:
+        raise DomainError("full MP20 scope must name a published partition: train, val, test")
+    return {
+        **_SCOPE_REQUIREMENTS[RecordScopePolicy.CDVAE_MP20_FULL],
+        "source_partition": partition,
+        "source_container_sha256": _CDVAE_MP20_FULL_CONTAINERS[partition][0],
+    }
+
+
+def full_cdvae_mp20_container_uri(partition: str) -> str:
+    """The revision-pinned URI of one published CDVAE MP-20 container."""
+    if partition not in _CDVAE_MP20_FULL_CONTAINERS:
+        raise DomainError("unknown CDVAE MP20 partition")
+    return (
+        f"https://raw.githubusercontent.com/txie-93/cdvae/{_CDVAE_MP20_REVISION}"
+        f"/data/mp_20/{partition}.csv"
+    )
+
+
+def full_cdvae_mp20_containers() -> tuple[tuple[str, str, int], ...]:
+    """``(partition, container SHA-256, row count)`` in the published file order."""
+    return tuple(
+        (partition, *_CDVAE_MP20_FULL_CONTAINERS[partition])
+        for partition in CDVAE_MP20_PARTITIONS
+    )
+
+
+def full_cdvae_mp20_scope(
+    *, source_metadata_sha256: str, source_partition: str
+) -> SourceRecordScopeEvidence:
+    """Bind one row digest and its published partition to the historical review.
+
+    The row digest covers the partition, row index, material ID, CIF digest and
+    all property text of the row; the partition is repeated as a claim so that
+    compiled records carry it without re-reading the source.
+    """
+    claims = _full_mp20_claims(source_partition)
+    return SourceRecordScopeEvidence(
+        policy=RecordScopePolicy.CDVAE_MP20_FULL,
+        claims=tuple(claims.items()),
+        source_metadata_sha256=source_metadata_sha256,
+        evidence_uri=full_cdvae_mp20_container_uri(source_partition),
+        attribution=(
+            "Materials Project: Jain et al. (2013), doi:10.1063/1.4812323",
+            "CDVAE benchmark curation: Xie et al., arXiv:2110.06197",
+        ),
+    )
+
+
+def full_cdvae_mp20_source(
+    *, reviewed_on: str, training_use: Permission = Permission.UNRESOLVED
+) -> DatasetSourceDeclaration:
+    """Declare every row of the frozen benchmark, without inferring permission.
+
+    Derived from :func:`historical_cdvae_mp20_source`: the licence evidence,
+    notice and citations are the pilot's, unchanged; only the identity and the
+    scope (all rows of the three published containers, not a train subset)
+    differ.  Passing ALLOWED is an explicit reviewer assertion; other uses
+    remain unresolved.  The archive validator separately replays every row
+    against the pinned containers.
+    """
+    return replace(
+        historical_cdvae_mp20_source(reviewed_on=reviewed_on, training_use=training_use),
+        source_id="cdvae-mp20-historical-full",
+        name="Historical CDVAE MP20 benchmark corpus",
+        data_scope=(
+            "Frozen f857f598 CDVAE MP20 benchmark corpus: every row of train.csv, "
+            "val.csv and test.csv with its published partition; reviewed "
+            "ICSD-initialized DFT-relaxed MP lineage, not a raw ICSD export; original "
+            "MP database version and record-level licence metadata unknown"
+        ),
+        record_scope_policy=RecordScopePolicy.CDVAE_MP20_FULL,
+    )
+
+
+def full_cdvae_mp20_selection_spec_bytes() -> bytes:
+    """Canonical selection specification of the full corpus: every row, in file order."""
+    return _canonical_json(
+        {
+            "schema": "crystalatlas.mp20-full-selection-spec.v1",
+            "source_revision": _CDVAE_MP20_REVISION,
+            "partitions": [
+                {
+                    "partition": partition,
+                    "container_path": f"{partition}.csv",
+                    "container_sha256": digest,
+                    "row_count": count,
+                }
+                for partition, digest, count in full_cdvae_mp20_containers()
+            ],
+            "selection_rule": "every-row",
+            "output_order": "published-partition-order-then-source-row-index",
+            "selection_depends_on": [],
+            "upstream_partition_recorded_per_row": True,
+            "refill_after_preprocessing_rejection": False,
+        }
+    ).encode("utf-8")
+
+
+def declared_source_partition(evidence: SourceRecordScopeEvidence) -> str | None:
+    """Return the split-layer partition a row's source assigned it, if it declares one.
+
+    Only the full-corpus policy declares a per-row partition.  The historical
+    pilot's ``source_partition`` claim is a fixed scope requirement (train
+    only), not an assignment, so it declares none and its split inputs keep
+    their fingerprints.
+    """
+    if not isinstance(evidence, SourceRecordScopeEvidence):
+        raise TypeError("evidence must be SourceRecordScopeEvidence")
+    if evidence.policy is not RecordScopePolicy.CDVAE_MP20_FULL:
+        return None
+    partition = dict(evidence.claims).get("source_partition")
+    if partition not in _CDVAE_MP20_SPLIT_PARTITIONS:
+        raise DomainError("full MP20 scope evidence names no published partition")
+    return _CDVAE_MP20_SPLIT_PARTITIONS[partition]
+
+
+def source_split_partitions(evidence: Iterable[SourceRecordScopeEvidence]) -> tuple[str, ...]:
+    """Distinct declared partitions of a record's rows, in train/validation/test order."""
+    declared = {declared_source_partition(item) for item in evidence} - {None}
+    return tuple(name for name in ("train", "validation", "test") if name in declared)
+
+
 def materials_project_core_source(
     *, terms_evidence_sha256: str, reviewed_on: str
 ) -> DatasetSourceDeclaration:
@@ -1751,6 +1910,7 @@ def materials_project_core_source(
 
 
 __all__ = [
+    "CDVAE_MP20_PARTITIONS",
     "SELECTED_SOURCE_IDS",
     "ArtifactChecksum",
     "ArtifactRole",
@@ -1770,7 +1930,13 @@ __all__ = [
     "canonical_record_payload_index_bytes",
     "canonical_record_scope_index_bytes",
     "crystallography_open_database_source",
+    "declared_source_partition",
     "evaluate_dataset_use",
+    "full_cdvae_mp20_container_uri",
+    "full_cdvae_mp20_containers",
+    "full_cdvae_mp20_scope",
+    "full_cdvae_mp20_selection_spec_bytes",
+    "full_cdvae_mp20_source",
     "historical_cdvae_mp20_source",
     "historical_cdvae_mp20_scope",
     "materials_project_core_source",
@@ -1779,4 +1945,5 @@ __all__ = [
     "ordered_record_ids_sha256",
     "ordered_record_payloads_sha256",
     "ordered_record_scopes_sha256",
+    "source_split_partitions",
 ]
